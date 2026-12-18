@@ -1,3 +1,102 @@
+# NemoChonk PRO 6000 (SM120) Tuning: Motto Gamba Edition
+
+> [!NOTE]
+> This section is a shisa-ai fork addition for serving **Mistral 5 Nano (95B-A7B)** on a single **NVIDIA RTX PRO 6000 Blackwell (SM120, 96 GiB)**. The upstream Mistral README follows below.
+
+## Results
+
+This is an initial effort to juice up performance and get a little more "brrrr" out of the reference code.
+
+All numbers below are measured on one SM120 GPU (RTX PRO 6000 Blackwell 96 GiB), single server, no contention, at `--max-model-len 32768`, with `temperature=0`, `reasoning_effort=low`, and the [How to run](#how-to-run) configuration. TTFT and ITL are measured client-side from the streaming OpenAI-compatible API.
+
+**Before** is the early SM120 bring-up: Humming linear backend, MTP depth 3, and SM120 Humming MXFP4 routed experts, but no online MXFP8 targets and before the SM120 skinny-GEMM, low-latency BF16 gate/decay, FLA decode-tiling, and parser-cache tuning.
+
+**After** is this fork's tuned configuration.
+
+### Decode (single stream, 25-token prompt, 128 output tokens)
+
+| Metric | Before | After | Change |
+| --- | --- | --- | --- |
+| Output throughput | 124.5 tok/s (121.0–132.3) | **219.4 tok/s** (219.3–225.5) | **1.76×** |
+| ITL | 6.16 ms (5.69–6.28) | **4.29 ms** (4.16–4.29) | **30% lower** |
+| TTFT | 245.4 ms (244.6–260.5) | **38.5 ms** (38.3–38.8) | **6.4× lower** |
+
+### Prefill (single request, TTFT)
+
+| Prompt tokens | Before TTFT | After TTFT | Before prompt tok/s | After prompt tok/s | Change |
+| --- | --- | --- | --- | --- | --- |
+| 1,624 (warm) | 251.0 ms (250.7–327.4) | **45.4 ms** (44.9–45.8; cold first run 115.5 ms) | 6.5k | **35.8k** | **5.5×** |
+| 1,621 | not measured | **44.0 ms** | — | **36.8k** | — |
+| 3,221 | not measured | **121.6 ms** | — | **26.5k** | — |
+| 6,421 | not measured | **212.4 ms** | — | **30.2k** | — |
+
+TTFT is prefill-only; the 1,624-token row comes from the long prompt in the decode benchmark, while the final 1,621/3,221/6,421 rows use the dedicated prefill benchmark.
+
+### Concurrency (~1.6K-token prompts, 128 output tokens per request)
+
+| Concurrency | Metric | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| 8 | Output throughput | 396.7 tok/s | **1,036.9 tok/s** | **2.61×** |
+| 8 | TTFT p50 / max | 1,367.8 / 1,577.4 ms | **138.8 / 139.3 ms** | **9.9× / 11.3× lower** |
+| 16 | Output throughput | not measured | **1,644.2 tok/s** | — |
+| 16 | TTFT p50 / max | not measured | **206.9 / 207.9 ms** | — |
+
+### FLA decode microbenchmark
+
+The GDP decode kernel runs 24 heads with `K=128`, `V=64`, and an FP32 recurrent state. On SM120, changing the value tile from `BV=32` to `BV=8` spreads the same state work over 4× more blocks: **24.57 µs → 12.29 µs per layer** for the 4-token speculative window (12 Householder steps) under CUDA graph replay.
+
+## How to run
+
+Follow the upstream [Install](#install) section, then launch this fork with the tuned configuration:
+
+```bash
+vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --host 127.0.0.1 --port 8010 --served-model-name nemochonk \
+  --tokenizer-mode mistral --config-format mistral --load-format mistral \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+  --max-model-len 32768 --reasoning-parser mistral \
+  --enable-auto-tool-choice --tool-call-parser mistral \
+  --linear-backend humming \
+  --quantization-config '{"targets":{"re:.*lm_head$":"mxfp8","re:.*self_attn\\.wqkv_gate$":"mxfp8","re:.*routed_expert_down_proj$":"mxfp8","re:.*routed_expert_up_proj$":"mxfp8"}}'
+```
+
+For an offline checkpoint, pass its local directory instead of the Hugging Face model ID and set `HF_HUB_OFFLINE=1`. `--max-model-len 32768` is the tested serving length; raise it as needed.
+
+Smoke check:
+
+```bash
+curl http://127.0.0.1:8010/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 17 * 23?"}],"max_tokens":32}'
+```
+
+## Optimal configuration
+
+- **Hardware:** single RTX PRO 6000 Blackwell 96 GiB (SM120), `TP=1`.
+- **Backend:** `--linear-backend humming`; default indexed Humming MoE (grouped MoE was tested and dropped).
+- **Speculative decoding:** checkpoint MTP drafter with `num_speculative_tokens: 3`.
+- **Online MXFP8 targets:** `lm_head`, GDN `self_attn.wqkv_gate`, and routed expert `down_proj`/`up_proj`. Keep GDN `o_proj` in BF16 (MXFP8 `o_proj` was tested and dropped); checkpoint-native MXFP8 layers (shared experts, DSA `qkv_proj`/`o_proj`, indexer `wq_b`) remain unchanged.
+- **Context:** tested at `--max-model-len 32768` with Mistral reasoning/tool parsers enabled.
+
+## Code customizations in this fork
+
+- **SM120 Humming MXFP4 routed experts:** added `MistralSm120HummingMxfp4MoEMethod` to run the checkpoint's MXFP4 routed experts through Humming W4A8 kernels on SM120, with indexed/grouped dispatch.
+- **SM120 sparse-MQA attention:** enabled compute capability 12 in `MistralSparseMQABackend.supports_compute_capability`.
+- **SM120 low-latency BF16 paths:** enabled the cuteDSL low-latency BF16 GEMM for SM120 MoE gates and GDN decay/beta projections (`GateLinear`, `MistralGDPAttention`).
+- **SM120 skinny GEMMs:** added tuned plans for GDN `wqkv_gate`, `o_proj`, `w_decay_beta`, sparse indexer `wk_weights_proj`, and latent MoE up/down shapes.
+- **FLA decode tiling:** set `BV=8` on SM120 for the 24-head `K=128`, `V=64` GDP decode shape in `fused_recurrent_gated_delta_rule_fwd`.
+- **Quantized head path:** added online MXFP8 `supports_lm_head = True` and cast quantized `lm_head` logits to the requested FP32 `head_dtype`.
+- **Streaming parser cache:** cached the expensive drop-terminal lexer shape per tokenizer/config in `StreamingParserEngine`.
+- **Local checkpoint scan:** made local-directory safetensors header scanning use a sorted glob instead of `list_safetensors`.
+
+## Caveats
+
+- Quality validation here is a 10-prompt chat smoke (math, code, reasoning, fact, summary, logic, haiku), not a production evaluation suite. Verify quality before relying on the quantized `lm_head`/`wqkv_gate`/routed targets in production.
+- These numbers are single-GPU, single-stream or fixed-concurrency measurements on one RTX PRO 6000 Blackwell; they are not a multi-GPU or Flash-model result.
+- SM120 tuning is gated to SM120; upstream SM90/SM100/SM103 paths are left unchanged.
+
+---
+
 <p align="center">
   <a href="https://mistral.ai">
     <picture>
