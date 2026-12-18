@@ -103,6 +103,9 @@ async def init_app_state(
     engine_client.renderer.set_mm_request_policy(
         MultiModalRequestPolicy(trust_request_mm_kwargs=args.trust_request_mm_kwargs)
     )
+    # Join the background structured-output warmup before parser validation
+    # constructs MistralParser (which touches the grammar factory/tokenizer).
+    engine_client.renderer.warmup_structured_outputs()
 
     state.online_renderer = OnlineRenderer(
         model_config=engine_client.model_config,

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import importlib
 import multiprocessing
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -11,8 +12,9 @@ import numpy as np
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
-from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.tokenizers import TokenizerLike, cached_tokenizer_from_config
 from vllm.utils.import_utils import LazyLoader
+from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.v1.structured_output.backend_guidance import GuidanceBackend
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
@@ -36,6 +38,46 @@ else:
 
 
 logger = init_logger(__name__)
+
+
+def warmup_structured_output_runtime(
+    vllm_config: VllmConfig,
+    tokenizer: TokenizerLike | None = None,
+) -> None:
+    """Pre-initialize tokenizer-backed structured-output state.
+
+    `SamplingParams._validate_structured_outputs` imports the structured-output
+    backends lazily, and Mistral Tekken tokenizers build an `llguidance`
+    tokenizer on first use. Both the API server validation path and the engine
+    core `GuidanceBackend` path pay that per-process cost on the first request
+    unless it is warmed while the engine starts.
+    """
+    model_config = vllm_config.model_config
+    if model_config is None or model_config.skip_tokenizer_init:
+        return
+    if tokenizer is None:
+        tokenizer = cached_tokenizer_from_config(model_config)
+    if tokenizer is None:
+        return
+
+    # Warm the backend modules imported by SamplingParams validation.
+    guidance = importlib.import_module(
+        "vllm.v1.structured_output.backend_guidance"
+    )
+    importlib.import_module("vllm.v1.structured_output.backend_outlines")
+    importlib.import_module("vllm.v1.structured_output.backend_xgrammar")
+    # Resolve the lazy llguidance handle used by guidance validation.
+    _ = guidance.llguidance.LLMatcher
+
+    backend_name = getattr(vllm_config.structured_outputs_config, "backend", "auto")
+    if (
+        backend_name in ("auto", "guidance")
+        and is_mistral_tokenizer(tokenizer)
+        and getattr(tokenizer, "is_tekken", False)
+    ):
+        # Mistral chat requests carry a parser-generated Lark grammar, which
+        # validation and GuidanceBackend compile through llguidance.
+        _ = tokenizer.llg_tokenizer
 
 
 class ConstraintBounds(NamedTuple):

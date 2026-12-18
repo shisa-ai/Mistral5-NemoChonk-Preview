@@ -157,6 +157,11 @@ class BaseRenderer(ABC, Generic[_T]):
         # warmup already ran even after reset_mm_cache joined it first, and
         # avoid running warmup_mm a second time.
         self._mm_warmup_done: bool = False
+        # Background structured-output warmup future. Launched after the
+        # engine-core fork to overlap the first-request llguidance/backend
+        # initialization with model loading. Joined by warmup() / shutdown().
+        self._structured_output_warmup_future: Future[None] | None = None
+        self._structured_output_warmup_done: bool = False
 
         # Thread pool executor for blocking tokenizer operations.  The
         # multimodal processor receives a deep-copied tokenizer (see #36557)
@@ -402,6 +407,44 @@ class BaseRenderer(ABC, Generic[_T]):
             future.result()
             self._mm_warmup_future = None
 
+    def _warmup_structured_outputs(self) -> None:
+        if self._structured_output_warmup_done:
+            return
+        try:
+            if self.tokenizer is not None:
+                from vllm.v1.structured_output import (
+                    warmup_structured_output_runtime,
+                )
+
+                warmup_structured_output_runtime(self.config, self.tokenizer)
+        except Exception:
+            logger.warning("Structured output warmup failed", exc_info=True)
+        finally:
+            self._structured_output_warmup_done = True
+
+    def _join_structured_output_warmup(self) -> None:
+        future = self._structured_output_warmup_future
+        if future is not None:
+            future.result()
+            self._structured_output_warmup_future = None
+
+    def warmup_structured_outputs(self) -> None:
+        """Warm structured-output state once, joining any background task."""
+        self._join_structured_output_warmup()
+        self._warmup_structured_outputs()
+
+    def start_structured_output_warmup_in_background(self) -> None:
+        """Warm structured-output state while the engine core initializes."""
+        if (
+            self.tokenizer is None
+            or self._structured_output_warmup_done
+            or self._structured_output_warmup_future is not None
+        ):
+            return
+        self._structured_output_warmup_future = self._executor.submit(
+            self._warmup_structured_outputs
+        )
+
     def warmup(self, chat_params: ChatParams | None = None) -> None:
         """Warm up this renderer to avoid first-request latency.
 
@@ -443,6 +486,7 @@ class BaseRenderer(ABC, Generic[_T]):
         # Idempotent: no-op if the background warmup (or a prior reset_mm_cache)
         # already ran the MM warmup.
         self.warmup_mm()
+        self.warmup_structured_outputs()
 
     async def clear_mm_cache_async(self) -> None:
         """Serialize clear_mm_cache through the multimodal executor to avoid
@@ -480,11 +524,12 @@ class BaseRenderer(ABC, Generic[_T]):
                 raise
 
     def shutdown(self) -> None:
-        # Wait for any background MM warmup to finish first: it runs on the
-        # _mm_executor and touches the mm_processor_cache, so it must be
+        # Wait for any background warmup to finish first: it runs on the
+        # renderer executors and touches shared caches/state, so it must be
         # quiescent before _resources.close() tears down the executors and
         # the cache (both are registered as resources in __init__).
         self._join_mm_warmup()
+        self._join_structured_output_warmup()
         self._resources.close()
 
     def get_bos_token_id(self) -> int | None:

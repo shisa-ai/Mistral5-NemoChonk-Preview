@@ -2127,9 +2127,10 @@ class TestMistralTokenizer:
         llg_tokenizer = mistral_tokenizer.llg_tokenizer
         assert isinstance(llg_tokenizer, llguidance.LLTokenizer)
 
-        # Test caching
+        # Test caching and reuse of the grammar factory's tokenizer
         llg_tokenizer_2 = mistral_tokenizer.llg_tokenizer
         assert llg_tokenizer is llg_tokenizer_2
+        assert llg_tokenizer is mistral_tokenizer.grammar_factory.llg_tokenizer
 
     @pytest.mark.parametrize(
         "messages,tools,tekken_expected_substrings,spm_expected_substrings",

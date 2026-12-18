@@ -860,11 +860,12 @@ class MPClient(EngineCoreClient):
 
     def _start_mm_warmup(self) -> None:
         # Called once the engine-core process(es) have been created (forked or
-        # externally managed). Overlap the frontend MM warmup with the
-        # engine-core model load. This is a no-op when no renderer was passed
-        # (e.g. text-only serving or tests).
+        # externally managed). Overlap the frontend MM and structured-output
+        # warmups with the engine-core model load. This is a no-op when no
+        # renderer was passed (e.g. tests).
         if self._renderer is not None:
             self._renderer.start_mm_warmup_in_background()
+            self._renderer.start_structured_output_warmup_in_background()
 
     def start_engine_core_monitor(self):
         """Start a monitor thread for engine core processes."""

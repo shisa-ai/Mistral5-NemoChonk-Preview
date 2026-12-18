@@ -123,7 +123,10 @@ from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
-from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output import (
+    StructuredOutputManager,
+    warmup_structured_output_runtime,
+)
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
@@ -169,6 +172,26 @@ class EngineCore:
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
 
+        # Warm tokenizer-backed structured-output state while the model loads.
+        structured_output_warmup: threading.Thread | None = None
+        model_config = vllm_config.model_config
+        if model_config is not None and not model_config.skip_tokenizer_init:
+
+            def _warmup_structured_outputs() -> None:
+                try:
+                    warmup_structured_output_runtime(vllm_config)
+                except Exception:
+                    logger.warning(
+                        "Structured output warmup failed", exc_info=True
+                    )
+
+            structured_output_warmup = threading.Thread(
+                target=_warmup_structured_outputs,
+                name="structured-output-warmup",
+                daemon=True,
+            )
+            structured_output_warmup.start()
+
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
         self._pooler_config_logged = False
@@ -192,6 +215,9 @@ class EngineCore:
             except Exception:
                 logger.exception("Executor shutdown after failed startup failed")
             raise
+        finally:
+            if structured_output_warmup is not None:
+                structured_output_warmup.join()
         self.structured_output_manager = StructuredOutputManager(vllm_config)
 
         # Setup scheduler.

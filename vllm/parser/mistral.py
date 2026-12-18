@@ -336,6 +336,13 @@ class MistralParser(ParserEngine):
         )
         super().__init__(tokenizer, tools, **kwargs)
 
+        # Constructing the lazy grammar factory is expensive (it builds
+        # mistral-common's tokenizer-backed grammar helper). Parser instances
+        # are validated at API-server startup, so warm it here instead of on
+        # the first request's adjust_request.
+        if getattr(tokenizer, "supports_grammar", False):
+            _ = tokenizer.grammar_factory
+
         self._tool_calls_token_id: int | None = self.vocab.get(_TOOL_CALLS)
 
         # Tool calls use the legacy parser for all tokenizer versions;

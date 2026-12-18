@@ -582,4 +582,8 @@ class MistralTokenizer(TokenizerLike):
     def llg_tokenizer(self) -> "llguidance.LLTokenizer":
         if not self.is_tekken:
             raise ValueError("`llg_tokenizer` is only supported for Tekkenizers.")
+        if self.supports_grammar:
+            # GrammarFactory builds its own LLTokenizer in __init__. Reuse it
+            # instead of constructing a second vocabulary-sized copy.
+            return self.grammar_factory.llg_tokenizer
         return from_mistral_tokenizer(self.mistral)
