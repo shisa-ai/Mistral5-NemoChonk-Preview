@@ -21,13 +21,13 @@ PAD_SLOT_ID = -1
 NULL_BLOCK_ID = 0
 
 
-def _load_fused_recurrent_gdp_decode():
+def _load_gdp_decode_module():
     try:
-        from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton import (
-            fused_recurrent_gdp_decode,
+        from vllm.models.mistral.mistral_large5.nvidia import (
+            gdp_decode_triton as mod,
         )
 
-        return fused_recurrent_gdp_decode
+        return mod
     except ImportError:
         pass
 
@@ -63,7 +63,7 @@ def _load_fused_recurrent_gdp_decode():
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
-        return module.fused_recurrent_gdp_decode
+        return module
     finally:
         for name, prev in injected.items():
             if prev is None:
@@ -72,7 +72,8 @@ def _load_fused_recurrent_gdp_decode():
                 sys.modules[name] = prev
 
 
-fused_recurrent_gdp_decode = _load_fused_recurrent_gdp_decode()
+gdp_decode_mod = _load_gdp_decode_module()
+fused_recurrent_gdp_decode = gdp_decode_mod.fused_recurrent_gdp_decode
 
 
 def _fp64_gdp_decode_ref(
@@ -536,3 +537,146 @@ def test_cudagraph_capture_and_replay_bit_exact() -> None:
         torch.accelerator.synchronize()
         assert torch.equal(out_graph, out_eager)
         assert torch.equal(state_graph, state_eager)
+
+
+def test_high_sm_bv8_tile_selection_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    select = gdp_decode_mod._select_gdp_decode_config
+    # Wide GPUs (e.g. 188 SMs) pick BV=8 at BS=1 (96 < 188) and BV=16 at BS=2.
+    assert select(64, 1, 24, sm_count=188) == (8, 1, 2)
+    assert select(64, 2, 24, sm_count=188) == (16, 1, 2)
+    assert select(64, 32, 24, sm_count=188) == (32, 2, 2)
+    # Narrower GPUs (24 or 58 SMs) stay on BV=16 at BS=1.
+    assert select(64, 1, 24, sm_count=24) == (16, 1, 2)
+    assert select(64, 1, 24, sm_count=58) == (16, 1, 2)
+
+    torch.manual_seed(77)
+    bs, spec_len = 1, 4
+    h_qk, h_v, k_dim, v_dim, n_h = 24, 24, 128, 64, 3
+    q = torch.randn((bs * spec_len, h_qk, k_dim), dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(
+        (bs * spec_len, h_qk, n_h, k_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    v = torch.randn(
+        (bs * spec_len, h_v, n_h, v_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    decay = torch.randn((bs * spec_len, h_v), dtype=torch.bfloat16, device="cuda")
+    beta_logits = torch.randn(
+        (bs * spec_len, h_v, n_h), dtype=torch.bfloat16, device="cuda"
+    )
+    a_log = torch.randn((h_v,), dtype=torch.float32, device="cuda") * 0.5
+    dt_bias = torch.randn((h_v,), dtype=torch.float32, device="cuda") * 0.5
+    state_init = (
+        torch.randn((6, h_v, v_dim, k_dim), dtype=torch.float32, device="cuda") * 0.25
+    )
+    state_indices = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32, device="cuda")
+    query_start_loc = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
+    num_accepted = torch.tensor([1], dtype=torch.int32, device="cuda")
+
+    st_bv8 = state_init.clone()
+    monkeypatch.setattr(gdp_decode_mod, "_device_sm_count", lambda _idx: 188)
+    out_bv8 = fused_recurrent_gdp_decode(
+        q=q,
+        k=k,
+        v=v,
+        ssm_state=st_bv8,
+        state_indices=state_indices,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted,
+        decay=decay,
+        beta_logits=beta_logits,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        decay_lower_bound=-20.0,
+    )
+
+    st_bv16 = state_init.clone()
+    monkeypatch.setattr(gdp_decode_mod, "_device_sm_count", lambda _idx: 24)
+    out_bv16 = fused_recurrent_gdp_decode(
+        q=q,
+        k=k,
+        v=v,
+        ssm_state=st_bv16,
+        state_indices=state_indices,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted,
+        decay=decay,
+        beta_logits=beta_logits,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        decay_lower_bound=-20.0,
+    )
+
+    assert torch.equal(out_bv8, out_bv16)
+    assert torch.equal(st_bv8, st_bv16)
+
+
+def test_precomputed_gates_transposed_kv_1d_indices_and_empty_batch() -> None:
+    torch.manual_seed(314)
+    bs, h_qk, h_v, k_dim, v_dim, n_h = 4, 24, 24, 128, 64, 3
+    q = torch.randn((bs, h_qk, k_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    # Transposed [tok, nh, H, D] layout matching kv_out.transpose(1, 2) in gdp.py.
+    k_src = (
+        torch.randn((bs, n_h, h_qk, k_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    )
+    v_src = (
+        torch.randn((bs, n_h, h_v, v_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    )
+    k = k_src.transpose(1, 2)
+    v = v_src.transpose(1, 2)
+    decay = torch.randn((bs, h_v), dtype=torch.bfloat16, device="cuda")
+    beta_logits = torch.randn((bs, h_v, n_h), dtype=torch.bfloat16, device="cuda")
+    a_log = torch.randn((h_v,), dtype=torch.float32, device="cuda") * 0.5
+    dt_bias = torch.randn((h_v,), dtype=torch.float32, device="cuda") * 0.5
+
+    g = -a_log.float().exp() * F.softplus(decay.float() + dt_bias)
+    beta = beta_logits.float().sigmoid()
+
+    state_init = (
+        torch.randn((bs + 2, h_v, v_dim, k_dim), dtype=torch.float32, device="cuda")
+        * 0.2
+    )
+    # 1D state_indices with query_start_loc=None (uniform 1 token/seq).
+    state_indices_1d = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
+    query_start_loc = torch.arange(0, bs + 1, dtype=torch.int32, device="cuda")
+
+    st_pre = state_init.clone()
+    out_pre = fused_recurrent_gdp_decode(
+        q=q,
+        k=k,
+        v=v,
+        ssm_state=st_pre,
+        state_indices=state_indices_1d,
+        g=g,
+        beta=beta,
+    )
+    ref_out, ref_state = _fp64_gdp_decode_ref(
+        q,
+        k,
+        v,
+        decay,
+        beta_logits,
+        a_log,
+        dt_bias,
+        None,
+        state_init,
+        state_indices_1d,
+        query_start_loc,
+    )
+    assert (out_pre.double() - ref_out).abs().max().item() < 1.5e-2
+    assert (
+        st_pre[1 : bs + 1].double() - ref_state[1 : bs + 1]
+    ).abs().max().item() < 5e-3
+
+    # Empty batch (total_tokens == 0) must return empty output without launching.
+    empty_out = fused_recurrent_gdp_decode(
+        q=q[:0],
+        k=k[:0],
+        v=v[:0],
+        ssm_state=st_pre,
+        state_indices=state_indices_1d[:0],
+        g=g[:0],
+        beta=beta[:0],
+    )
+    assert empty_out.shape == (0, h_v, v_dim)

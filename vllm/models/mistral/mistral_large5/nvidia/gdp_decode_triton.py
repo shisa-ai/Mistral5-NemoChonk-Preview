@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -11,14 +12,34 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+@functools.lru_cache(maxsize=8)
+def _device_sm_count(device_index: int) -> int:
+    """Cache SM count per CUDA device to avoid property lookups in hot paths."""
+    if not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
 def _select_gdp_decode_config(
-    v_dim: int, num_seqs: int, hv: int
+    v_dim: int,
+    num_seqs: int,
+    hv: int,
+    sm_count: int = 0,
 ) -> tuple[int, int, int]:
     """Select (BV, num_warps, num_stages) without runtime autotune state copies."""
     if v_dim < 16:
         return 16, 1, 2
     if num_seqs * hv > 256 and v_dim >= 32:
         return 32, 2, 2
+    # On high-SM GPUs (e.g. SM80/SM90/SM100/SM120), BV=16 can leave SMs idle at
+    # small decode batch sizes; BV=8 doubles block count and shrinks state regs.
+    if (
+        sm_count > 0
+        and v_dim >= 64
+        and v_dim % 8 == 0
+        and num_seqs * hv * (v_dim // 16) < sm_count
+    ):
+        return 8, 1, 2
     return 16, 1, 2
 
 
@@ -97,9 +118,7 @@ def fused_recurrent_gdp_decode_kernel(
         return
 
     i_read = (
-        (tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1)
-        if IS_SPEC_DECODING
-        else 0
+        (tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1) if IS_SPEC_DECODING else 0
     )
     if i_read < 0:
         return
@@ -133,9 +152,9 @@ def fused_recurrent_gdp_decode_kernel(
         tok = bos + i_t
 
         if FUSE_GATES:
-            raw_dec = tl.load(
-                decay_or_g + tok * stride_g_tok + i_hv * stride_g_hv
-            ).to(tl.float32)
+            raw_dec = tl.load(decay_or_g + tok * stride_g_tok + i_hv * stride_g_hv).to(
+                tl.float32
+            )
             x = raw_dec + dt_b
             softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
             log_decay = -a_exp * softplus
@@ -151,14 +170,14 @@ def fused_recurrent_gdp_decode_kernel(
         v_tok_base = v + tok * stride_v_tok + i_hv * stride_v_hv + o_v
         b_tok_base = beta_or_logits + tok * stride_b_tok + i_hv * stride_b_hv
         for u in tl.static_range(NUM_HOUSEHOLDER):
-            b_k = tl.load(
-                k_tok_base + u * stride_k_u, mask=mask_k, other=0.0
-            ).to(tl.float32)
+            b_k = tl.load(k_tok_base + u * stride_k_u, mask=mask_k, other=0.0).to(
+                tl.float32
+            )
             if USE_QK_L2NORM_IN_KERNEL:
                 b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
-            b_v = tl.load(
-                v_tok_base + u * stride_v_u, mask=mask_v, other=0.0
-            ).to(tl.float32)
+            b_v = tl.load(v_tok_base + u * stride_v_u, mask=mask_v, other=0.0).to(
+                tl.float32
+            )
             b_beta = tl.load(b_tok_base + u * stride_b_u).to(tl.float32)
             if FUSE_GATES:
                 b_beta = tl.sigmoid(b_beta)
@@ -223,10 +242,7 @@ def fused_recurrent_gdp_decode(
         beta_or_logits = beta_logits
     else:
         assert (
-            g is not None
-            and beta is not None
-            and decay is None
-            and beta_logits is None
+            g is not None and beta is not None and decay is None and beta_logits is None
         ), "Pass either (g, beta) or (decay, beta_logits, a_log, dt_bias)"
         decay_or_g = g
         beta_or_logits = beta
@@ -279,7 +295,8 @@ def fused_recurrent_gdp_decode(
     has_lb = fuse_gates and (decay_lower_bound is not None)
     lb_val = float(decay_lower_bound) if has_lb else 0.0
 
-    bv, num_warps, num_stages = _select_gdp_decode_config(v_dim, num_seqs, hv)
+    sm_count = _device_sm_count(q.device.index or 0) if q.is_cuda else 0
+    bv, num_warps, num_stages = _select_gdp_decode_config(v_dim, num_seqs, hv, sm_count)
     grid = (triton.cdiv(v_dim, bv), num_seqs * hv)
     fused_recurrent_gdp_decode_kernel[grid](
         q=q,
