@@ -155,9 +155,12 @@ class LogitsProcessor(PluggableLayer):
         if not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
         ):
-            # Quantized heads run in their compute dtype (e.g. bf16) and return
-            # that dtype; cast the input into it and widen the logits to the
-            # requested head dtype.
+            if not getattr(lm_head.quant_method, "supports_lm_head", False):
+                raise ValueError(
+                    "A different head_dtype requires an unquantized lm_head "
+                    "or a quantization method with explicit lm_head support."
+                )
+            # Cast the result, not the packed weights. This is not FP32 compute.
             compute_dtype = getattr(lm_head.quant_method, "input_dtype", None)
             if compute_dtype is None:
                 compute_dtype = getattr(lm_head, "params_dtype", hidden_states.dtype)

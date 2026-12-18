@@ -359,6 +359,45 @@ def online_head_config(dist_init, monkeypatch, scheme):
         yield config
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM12x MXFP8"
+)
+def test_mxfp8_head_widens_native_logits_to_fp32(dist_init, tmp_path):
+    from transformers import LlamaConfig
+
+    from vllm.config import ModelConfig
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.quantization.online.mxfp8 import (
+        Mxfp8OnlineLinearMethod,
+    )
+
+    torch.manual_seed(0)
+    args = QuantizationConfigArgs(targets={"lm_head": "mxfp8"})
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    config = VllmConfig(model_config=ModelConfig(model=str(tmp_path), dtype="bfloat16"))
+    with set_current_vllm_config(config), torch.device(DEVICE):
+        head = ParallelLMHead(
+            4096,
+            HIDDEN,
+            params_dtype=torch.bfloat16,
+            quant_config=OnlineQuantizationConfig(args),
+            prefix="lm_head",
+            disable_tp=True,
+        )
+        assert isinstance(head.quant_method, Mxfp8OnlineLinearMethod)
+        loaded = (torch.randn(4096, HIDDEN) * 0.02).bfloat16()
+        head.weight.weight_loader(head.weight, loaded)
+        finalize_layerwise_processing(head, model_config=None)
+        x = torch.randn(4, HIDDEN, dtype=torch.bfloat16)
+        native = head.quant_method.apply(head, x)
+        processor = LogitsProcessor(4096)
+        processor.head_dtype = torch.float32
+        actual = processor(head, x)
+        assert actual is not None and torch.isfinite(actual).all()
+        assert native.dtype == torch.bfloat16
+        torch.testing.assert_close(actual, native.float(), rtol=0, atol=0)
+
+
 def _rel_err(out, ref):
     return ((out.float() - ref).norm() / ref.norm()).item()
 

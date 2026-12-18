@@ -414,6 +414,21 @@ def _make_gate_linear(monkeypatch, *, params_dtype, out_dtype=torch.float32):
     ).cuda()
 
 
+def test_gate_linear_sm12x_preserves_forced_fp32(dist_init, default_vllm_config):
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_device_capability_family(120):
+        pytest.skip("SM12x router fallback")
+    gate = GateLinear(
+        2048, 64, bias=False, params_dtype=torch.bfloat16, force_fp32_compute=True
+    )
+    gate.set_out_dtype(torch.float32)
+    assert gate.weight.dtype == torch.float32
+    assert not gate.allow_ll_fp32w_gemm
+    assert not gate.allow_ll_bf16_gemm
+
+
 def test_gate_linear_uses_ll_bf16_for_bf16_fast_path(monkeypatch):
     gate = _make_gate_linear(monkeypatch, params_dtype=torch.bfloat16)
     x = torch.randn(4, 2048, dtype=torch.bfloat16, device="cuda")

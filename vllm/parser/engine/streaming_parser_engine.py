@@ -5,9 +5,9 @@ incremental lexing, and state-machine-driven semantic event emission."""
 
 from __future__ import annotations
 
-import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.incremental_lexer import (
@@ -38,18 +38,22 @@ class _DropInfo:
     extra_token_ids: dict[int, str]
 
 
-def _build_drop_info(
-    config: ParserEngineConfig,
-    tokenizer,
-) -> _DropInfo | None:
-    try:
-        special_tokens: list[str] = list(tokenizer.all_special_tokens)
-        special_ids: list[int] = list(tokenizer.all_special_ids)
-    except (AttributeError, NotImplementedError):
-        return None
+@dataclass(frozen=True, eq=False)
+class _ConfigKey:
+    config: ParserEngineConfig
 
-    if not special_tokens:
-        return None
+    def __hash__(self):
+        return id(self.config)
+
+    def __eq__(self, other):
+        return isinstance(other, _ConfigKey) and self.config is other.config
+
+
+@lru_cache(maxsize=16)
+def _build_drop_info(
+    key: _ConfigKey, special_tokens: tuple[str, ...], special_ids: tuple[int, ...]
+) -> _DropInfo | None:
+    config = key.config
 
     configured_texts = (
         set(config.token_id_terminals.values())
@@ -88,25 +92,16 @@ def _build_drop_info(
     )
 
 
-# Building the drop-terminal LexerShape compiles one regex per special token,
-# which is expensive for large tokenizers and identical for every request.
-_DROP_INFO_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
 def _get_drop_info(
     config: ParserEngineConfig,
     tokenizer,
 ) -> _DropInfo | None:
     try:
-        per_tokenizer = _DROP_INFO_CACHE.setdefault(tokenizer, {})
-    except TypeError:
-        return _build_drop_info(config, tokenizer)
-    key = id(config)
-    entry = per_tokenizer.get(key)
-    if entry is None or entry[0] is not config:
-        entry = (config, _build_drop_info(config, tokenizer))
-        per_tokenizer[key] = entry
-    return entry[1]
+        tokens = tuple(tokenizer.all_special_tokens)
+        ids = tuple(tokenizer.all_special_ids)
+    except (AttributeError, NotImplementedError):
+        return None
+    return _build_drop_info(_ConfigKey(config), tokens, ids) if tokens else None
 
 
 class StreamingParserEngine:

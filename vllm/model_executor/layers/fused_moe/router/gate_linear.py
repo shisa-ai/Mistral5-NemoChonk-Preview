@@ -78,7 +78,7 @@ class GateLinear(ReplicatedLinear):
     ):
         is_hopper = current_platform.is_device_capability((9, 0))
         is_blackwell = current_platform.is_device_capability_family(100)
-        # SM120 (RTX PRO 6000 Blackwell) also supports the cuteDSL low-latency
+        # SM12x (RTX PRO 6000 / DGX Spark) also supports the cuteDSL low-latency
         # router GEMM; keep the specialized fp32/bf16x3 tiers SM90/SM100-only.
         is_sm120 = current_platform.is_device_capability_family(120)
         cdna_version = 0
@@ -89,7 +89,7 @@ class GateLinear(ReplicatedLinear):
         batch_invariant = envs.VLLM_BATCH_INVARIANT
         can_use_specialized_kernels = (
             current_platform.is_cuda()
-            and (is_hopper or is_blackwell or is_sm120)
+            and (is_hopper or is_blackwell)
             and not bias
             and not batch_invariant
         )
@@ -118,6 +118,16 @@ class GateLinear(ReplicatedLinear):
         self.is_unquantized = isinstance(self.quant_method, UnquantizedLinearMethod)
         can_use_specialized_kernels &= self.is_unquantized
 
+        # Only extend the BF16 tier, after resolving forced FP32 storage.
+        if (
+            is_sm120
+            and current_platform.is_cuda()
+            and self.is_unquantized
+            and not bias
+            and not batch_invariant
+            and self.weight.dtype == torch.bfloat16
+        ):
+            can_use_specialized_kernels = True
         self.allow_specialized_router_gemm = can_use_specialized_kernels
 
         # fp32 specialized kernel eligibility (exact dims, fp32 weight)
@@ -151,8 +161,7 @@ class GateLinear(ReplicatedLinear):
         # bf16->fp32 copy kernel that otherwise runs before grouped_topk. This is
         # the plain cuBLAS (CUDA) / hipBLASLt (ROCm) out_dtype epilogue, so it
         # applies on any CUDA-alike device (no bias, since torch.mm has no bias
-        # term). The specialized-kernel gate above excludes family-120 Blackwell
-        # (GB10 / DGX Spark), which this tier still covers. See #49921.
+        # term). See #49921.
         self._router_gemm_no_bias = self.is_unquantized and not bias
         self._router_gemm_cublas_capable = (
             (current_platform.is_cuda() or current_platform.is_rocm())

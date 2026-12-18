@@ -91,7 +91,7 @@ curl http://127.0.0.1:8010/v1/chat/completions \
 
 ## Caveats
 
-- Quality validation here is a 10-prompt chat smoke (math, code, reasoning, fact, summary, logic, haiku), not a production evaluation suite. Verify quality before relying on the quantized `lm_head`/`wqkv_gate`/routed targets in production.
+- The original 128-token smoke check was incomplete: both runs returned final answers for only 6 of 10 prompts. Code, reasoning, summary and creative writing each had a missing answer. The throughput figures do not establish quality parity for the four MXFP8 targets.
 - These numbers are single-GPU, single-stream or fixed-concurrency measurements on one RTX PRO 6000 Blackwell; they are not a multi-GPU or Flash-model result.
 - SM120 tuning is gated to SM120; upstream SM90/SM100/SM103 paths are left unchanged.
 

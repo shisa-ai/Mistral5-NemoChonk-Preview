@@ -647,6 +647,45 @@ class TestNoUnusedTokenizerAttr:
         assert not hasattr(engine, "_tokenizer")
 
 
+class TestDropInfoCache:
+    def test_special_token_changes_invalidate_drop_rules(self):
+        tokenizer = make_mock_tokenizer(
+            {"<old>": 0, "<new>": 1}, special_tokens=["<old>"]
+        )
+        config = _hermes_config()
+
+        def parsed():
+            engine = StreamingParserEngine(config, tokenizer)
+            events = engine.feed("a<old>b<new>c", []) + engine.finish()
+            return "".join(e.value for e in events if e.type == EventType.TEXT_CHUNK)
+
+        assert parsed() == "ab<new>c"
+        tokenizer.all_special_tokens = ["<new>"]
+        tokenizer.all_special_ids = [1]
+        assert parsed() == "a<old>bc"
+
+    def test_drop_info_cache_handles_unhashable_tokenizer(self):
+        from vllm.parser.engine.streaming_parser_engine import _get_drop_info
+
+        class UnhashableTokenizer:
+            __hash__ = None
+            all_special_tokens = ["<unk>"]
+            all_special_ids = [0]
+
+            def get_vocab(self):
+                return {}
+
+        config = _hermes_config()
+        tokenizer = UnhashableTokenizer()
+        info = _get_drop_info(config, tokenizer)
+        assert info is not None
+        assert _get_drop_info(config, tokenizer) is info
+        assert _get_drop_info(_hermes_config(), tokenizer) is not info
+        tokenizer.all_special_ids = [7]
+        updated = _get_drop_info(config, tokenizer)
+        assert updated is not None and set(updated.extra_token_ids) == {7}
+
+
 class TestArgsResetOnReentry:
     """When leaving TOOL_ARGS and later re-entering (e.g. two tool
     calls), the entering-TOOL_ARGS block resets args tracking.  The

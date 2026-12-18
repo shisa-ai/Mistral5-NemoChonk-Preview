@@ -1127,6 +1127,26 @@ def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatc
     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
 
 
+def test_ml5_read_tensor_names_local_dir_without_runai(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Local checkpoint scans read safetensors headers without runai."""
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    save_file(
+        {"weight": torch.zeros(1)},
+        str(tmp_path / "consolidated-00001-of-00001.safetensors"),
+    )
+
+    def fail_list_safetensors(*_args: Any, **_kwargs: Any) -> list[str]:
+        raise AssertionError("list_safetensors must not be called for local dirs")
+
+    monkeypatch.setattr(fp8_scales, "list_safetensors", fail_list_safetensors)
+    assert fp8_scales._read_tensor_names(str(tmp_path)) == frozenset({"weight"})
+
+
 def test_ml5_packed_mxfp4_auto_selects_without_user_quantization():
     """Packed MXFP4 checkpoints must auto-select the ML5 MXFP4 quant method when
     `--quantization` is omitted instead of being hijacked to `modelopt_mxfp8`."""
@@ -1195,6 +1215,36 @@ def test_ml5_humming_clamped_relu2_activation():
     )
     assert act["activation_type"] == "unary"
     assert "__float2bfloat16_rn((16.0f) * tanhf(a / (16.0f)))" in act["activation_impl"]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_ml5_sm120_humming_expert_contract(packed, default_vllm_config):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingIndexedExperts,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+        MistralSm120HummingMxfp4MoEMethod,
+    )
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_device_capability_family(120):
+        pytest.skip("SM12x Humming experts")
+    config = make_dummy_moe_config(
+        num_experts=512,
+        experts_per_token=8,
+        hidden_dim=768,
+        intermediate_size=512,
+        activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+    )
+    method = MistralSm120HummingMxfp4MoEMethod(moe=config, packed=packed)
+    assert config.moe_backend == "humming"
+    assert method.experts_cls is HummingIndexedExperts
+    assert method.packed is packed
+    config.has_bias = True
+    with pytest.raises(ValueError, match="unbiased BF16"):
+        MistralSm120HummingMxfp4MoEMethod(moe=config, packed=packed)
 
 
 def test_ml5_humming_clamped_relu2_supported_and_guarded():

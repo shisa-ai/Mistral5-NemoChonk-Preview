@@ -170,7 +170,7 @@ def test_soft_cap_holds_one_logits_sized_tensor(default_vllm_config):
     assert peak < 1.5 * logits.nbytes
 
 
-def test_fp32_head_rejects_quantized_lm_head(default_vllm_config):
+def test_fp32_head_rejects_unsupported_quant_method(default_vllm_config):
     lp = _build_processor(64)
     lp.head_dtype = torch.float32
     lm_head = _fake_lm_head(torch.randn(64, 16, dtype=torch.bfloat16), quantized=True)

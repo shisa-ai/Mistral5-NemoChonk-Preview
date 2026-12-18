@@ -135,6 +135,64 @@ def test_fused_recurrent_packed_decode_matches_reference(
     torch.testing.assert_close(state_packed, state_ref, rtol=rtol, atol=atol)
 
 
+def test_gdp_decode_matches_original_value_tile():
+    from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
+        fused_recurrent_gated_delta_rule_fwd,
+        fused_recurrent_gated_delta_rule_fwd_kernel,
+    )
+
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+    shape = (1, 12, 24)
+    q, k = torch.randn(
+        2, *shape, 128, device=DEVICE, dtype=torch.bfloat16, generator=generator
+    )
+    v = torch.randn(*shape, 64, device=DEVICE, dtype=q.dtype, generator=generator)
+    g = -torch.rand(shape, device=DEVICE, generator=generator)
+    beta = torch.rand(shape, device=DEVICE, generator=generator)
+    state = torch.randn(2, 24, 64, 128, device=DEVICE, generator=generator)
+    cu = torch.tensor([0, 12], device=DEVICE, dtype=torch.int32)
+    slots = torch.ones(1, 12, device=DEVICE, dtype=torch.int32)
+    out, final = fused_recurrent_gated_delta_rule_fwd(
+        q, k, v, g, beta, 128**-0.5, state.clone(), True, cu, slots, None, True
+    )
+    reference = torch.empty_like(v)
+    fused_recurrent_gated_delta_rule_fwd_kernel[(1, 2, 24)](
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        o=reference,
+        h0=state,
+        ht=state,
+        cu_seqlens=cu,
+        ssm_state_indices=slots,
+        num_accepted_tokens=None,
+        scale=128**-0.5,
+        N=1,
+        T=12,
+        B=1,
+        H=24,
+        HV=24,
+        K=128,
+        V=64,
+        BK=128,
+        BV=32,
+        stride_init_state_token=state.stride(0),
+        stride_final_state_token=state.stride(0),
+        stride_indices_seq=slots.stride(0),
+        stride_indices_tok=slots.stride(1),
+        IS_BETA_HEADWISE=False,
+        USE_QK_L2NORM_IN_KERNEL=True,
+        INPLACE_FINAL_STATE=True,
+        IS_KDA=False,
+        num_warps=1,
+        num_stages=3,
+    )
+    torch.testing.assert_close(out, reference, rtol=0, atol=0)
+    torch.testing.assert_close(final, state, rtol=0, atol=0)
+
+
 def test_packed_decode_keeps_beta_in_fp32():
     device = torch.device(DEVICE)
     dtype = torch.bfloat16
