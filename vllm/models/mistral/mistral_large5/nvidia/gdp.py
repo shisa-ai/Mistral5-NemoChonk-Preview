@@ -825,6 +825,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             is_rms_norm=True,
             activation="silu",
         )
+        # GDP prefill normalizes q/k with FLA's l2norm block kernel; warm its
+        # row-specialization classes so the first prefill does not JIT-compile.
+        from vllm.third_party.flash_linear_attention.ops.l2norm import (
+            l2norm_fwd_block,
+        )
+
+        l2norm_fwd_block.register_warmup(
+            dtype=vllm_config.model_config.dtype,
+            dim=self.head_k_dim,
+        )
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return self._checkpoint_alignment

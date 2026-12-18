@@ -1209,6 +1209,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
         # DCP not supported yet
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+        if self.vllm_config.kernel_config.enable_jit_warmup:
+            # MLA layers register these; the standalone DSA indexer backend
+            # (used by Mistral Large 5 sparse MQA) does not, so warm them here.
+            _PREPARE_UNIFORM_DECODE_KERNEL.register_warmup()
+            _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup()
 
     def _dcp_localize_decode_seq_lens(
         self,
