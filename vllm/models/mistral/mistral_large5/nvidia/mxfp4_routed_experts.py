@@ -17,7 +17,15 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     mxfp4_mxfp8_moe_quant_config,
 )
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingGroupedExperts,
+    HummingIndexedExperts,
+    get_humming_moe_gemm_type,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    make_mxfp4_moe_kernel,
+)
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
@@ -28,6 +36,9 @@ from vllm.model_executor.layers.quantization.online.mxfp4 import (
     _quantize_mxfp4_moe_weight,
 )
 from vllm.model_executor.layers.quantization.utils.humming import (
+    convert_to_humming_moe_kernel_format,
+    get_humming_moe_quant_config,
+    humming_moe_input_schema,
     stage_moe_weights_for_humming,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -397,6 +408,84 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         cast("Any", layer)._already_called_process_weights_after_loading = True
 
 
+class MistralSm120HummingMxfp4MoEMethod(MistralMxfp4Mxfp8BF16MoEMethod):
+    """ML5 MXFP4 routed experts on SM120 via Humming W4A8 kernels."""
+
+    def __init__(self, *, moe: FusedMoEConfig, packed: bool = False) -> None:
+        OnlineMoEMethodBase.__init__(self, moe)
+        self.packed = packed
+        gemm_type = get_humming_moe_gemm_type(moe)
+        if gemm_type == "indexed":
+            self.experts_cls = HummingIndexedExperts
+        elif gemm_type in ("grouped_contiguous", "grouped"):
+            self.experts_cls = HummingGroupedExperts
+        else:
+            raise ValueError(f"Unsupported Humming MoE gemm type: {gemm_type}")
+        self.mxfp4_backend = Mxfp4MoeBackend.HUMMING
+        self.activation_quant_key = kMxfp8Dynamic
+        self.weight_block_size = [1, 32]
+        if moe.moe_backend == "auto":
+            moe.moe_backend = "humming"
+        if moe.moe_backend != "humming":
+            raise ValueError(
+                "ML5 SM120 MXFP4 routed experts require the Humming backend"
+            )
+        if moe.has_bias or moe.in_dtype != torch.bfloat16:
+            raise ValueError("ML5 MXFP4 routed experts require unbiased BF16 layers")
+        supported, reason = self.experts_cls.is_supported_config(
+            self.experts_cls,
+            moe,
+            kMxfp4Static,
+            kMxfp8Dynamic,
+            moe.activation_format,
+        )
+        if not supported:
+            raise NotImplementedError(f"ML5 SM120 MXFP4 Humming experts: {reason}")
+
+    def _setup_kernel(
+        self,
+        layer: RoutedExperts,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+    ) -> None:
+        replace_parameter(layer, "w13_weight", w13_weight)
+        replace_parameter(layer, "w2_weight", w2_weight)
+        replace_parameter(layer, "w13_weight_scale", w13_weight_scale)
+        replace_parameter(layer, "w2_weight_scale", w2_weight_scale)
+        restore_device = get_layerwise_info(layer).restore_device
+        record_metadata_for_reloading(layer)
+        info = get_layerwise_info(layer)
+        info.restore_device = restore_device
+        info.stage_on_cpu = False
+
+        stage_moe_weights_for_humming(
+            layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+        )
+        convert_to_humming_moe_kernel_format(
+            layer,
+            quant_config={"quant_method": "mxfp4"},
+            input_schema=humming_moe_input_schema(kMxfp8Dynamic),
+            allow_input_schema_fallback=False,
+        )
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        self.moe_kernel = make_mxfp4_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            mxfp4_backend=self.mxfp4_backend,
+            experts_cls=self.experts_cls,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        self.moe_kernel.fused_experts.keep_constants(layer)
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+
+    def get_fused_moe_quant_config(
+        self, layer: RoutedExperts
+    ) -> FusedMoEQuantConfig:
+        return get_humming_moe_quant_config(layer)
+
+
 class MistralHopperOnlineMxfp4MoEMethod(Mxfp4OnlineMoEMethod):
     """Online BF16 -> MXFP4 routed experts on SM90 via Humming with CPU staging."""
 
@@ -503,6 +592,10 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
                 if self.packed_routed_experts:
                     return Mxfp4MoEMethod(moe=layer.moe_config)
                 return MistralHopperOnlineMxfp4MoEMethod(moe=layer.moe_config)
+            if current_platform.is_device_capability_family(120):
+                return MistralSm120HummingMxfp4MoEMethod(
+                    moe=layer.moe_config, packed=self.packed_routed_experts
+                )
             return MistralMxfp4Mxfp8BF16MoEMethod(
                 moe=layer.moe_config, packed=self.packed_routed_experts
             )

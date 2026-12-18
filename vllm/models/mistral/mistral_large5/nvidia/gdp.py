@@ -755,6 +755,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and (
                 current_platform.is_device_capability((9, 0))
                 or current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
             )
             and is_ll_bf16_gemm_available()
             and self.w_decay_beta.weight.dtype == torch.bfloat16

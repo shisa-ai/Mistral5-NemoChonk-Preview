@@ -78,6 +78,9 @@ class GateLinear(ReplicatedLinear):
     ):
         is_hopper = current_platform.is_device_capability((9, 0))
         is_blackwell = current_platform.is_device_capability_family(100)
+        # SM120 (RTX PRO 6000 Blackwell) also supports the cuteDSL low-latency
+        # router GEMM; keep the specialized fp32/bf16x3 tiers SM90/SM100-only.
+        is_sm120 = current_platform.is_device_capability_family(120)
         cdna_version = 0
         if current_platform.is_rocm():
             from vllm.platforms.rocm import get_cdna_version
@@ -86,7 +89,7 @@ class GateLinear(ReplicatedLinear):
         batch_invariant = envs.VLLM_BATCH_INVARIANT
         can_use_specialized_kernels = (
             current_platform.is_cuda()
-            and (is_hopper or is_blackwell)
+            and (is_hopper or is_blackwell or is_sm120)
             and not bias
             and not batch_invariant
         )

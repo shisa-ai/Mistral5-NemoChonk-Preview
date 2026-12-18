@@ -200,12 +200,21 @@ def _has_fp8_weight_scales(
 
 def _read_tensor_names(checkpoint: str) -> frozenset[str]:
     """Read tensor names from local or object-storage safetensors headers."""
-    paths = [
-        path
-        for path in list_safetensors(path=checkpoint)
-        if Path(path).match("consolidated*.safetensors")
-        or Path(path).match("*.safetensors")
-    ]
+    checkpoint_path = Path(checkpoint)
+    if checkpoint_path.is_dir():
+        paths = [
+            str(path)
+            for path in sorted(checkpoint_path.glob("consolidated*.safetensors"))
+        ]
+        if not paths:
+            paths = [str(path) for path in sorted(checkpoint_path.glob("*.safetensors"))]
+    else:
+        paths = [
+            path
+            for path in list_safetensors(path=checkpoint)
+            if Path(path).match("consolidated*.safetensors")
+            or Path(path).match("*.safetensors")
+        ]
     if not paths:
         raise FileNotFoundError(f"No safetensors files in {checkpoint}")
 

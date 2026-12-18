@@ -505,12 +505,44 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+# RTX PRO 6000 Blackwell (SM120), measured on Mistral 5 Nano BF16
+# projections under CUDA graph replay with cold weights.
+SM120_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # GDN fused QKV/output-gate projection (N = q_dim + k_dim + v_dim + gate).
+    (18432, 3072): {
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=4, vector_width=2, static_k=3072),
+    },
+    # GDN output projection.
+    (3072, 1536): {
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=4, vector_width=4, static_k=1536),
+    },
+    # GDN decay/beta projection.
+    (96, 3072): {
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=2, vector_width=8, static_k=3072),
+    },
+    # Sparse indexer merged wk + weights projection (128 + 4 rows).
+    (132, 3072): {
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=2, vector_width=4, static_k=3072),
+    },
+    # Latent MoE up projection (768 -> 3072).
+    (3072, 768): {
+        1: SkinnyGemmConfig(1, 64, 4, k_unroll=2, vector_width=4, static_k=768),
+        4: SkinnyGemmConfig(4, 32, 4, k_unroll=2, vector_width=8, static_k=768),
+    },
+    # Latent MoE down projection (3072 -> 768).
+    (768, 3072): {
+        1: SkinnyGemmConfig(1, 128, 4, k_unroll=2, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=3072),
+    },
+}
+
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
     (10, 0): SM100_SKINNY_GEMM_PLANS,
     # B300: every entry also beats cuBLAS by at least 10% on SM103.
     (10, 3): SM100_SKINNY_GEMM_PLANS,
+    (12, 0): SM120_SKINNY_GEMM_PLANS,
     (12, 1): SM121_SKINNY_GEMM_PLANS,
 }
 

@@ -155,10 +155,19 @@ class LogitsProcessor(PluggableLayer):
         if not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
         ):
-            raise ValueError(
-                "A head_dtype different from the model dtype is only "
-                "supported for an unquantized lm_head."
+            # Quantized heads run in their compute dtype (e.g. bf16) and return
+            # that dtype; cast the input into it and widen the logits to the
+            # requested head dtype.
+            compute_dtype = getattr(lm_head.quant_method, "input_dtype", None)
+            if compute_dtype is None:
+                compute_dtype = getattr(lm_head, "params_dtype", hidden_states.dtype)
+            head_input = hidden_states
+            if head_input.dtype != compute_dtype:
+                head_input = head_input.to(compute_dtype)
+            logits = lm_head.quant_method.apply(
+                lm_head, head_input, bias=embedding_bias
             )
+            return logits.to(self.head_dtype)
         if (
             self.head_dtype == torch.float32
             and (current_platform.is_cuda_alike() or current_platform.is_xpu())

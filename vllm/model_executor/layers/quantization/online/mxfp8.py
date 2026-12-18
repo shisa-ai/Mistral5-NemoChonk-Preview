@@ -46,6 +46,7 @@ class Mxfp8OnlineLinearMethod(OnlineLinearBase):
     """
 
     activation_quant_key: QuantKey | None = None
+    supports_lm_head = True
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
