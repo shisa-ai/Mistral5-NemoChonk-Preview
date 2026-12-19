@@ -411,10 +411,8 @@ class BaseRenderer(ABC, Generic[_T]):
         if self._structured_output_warmup_done:
             return
         try:
-            if self.tokenizer is not None:
-                from vllm.v1.structured_output import (
-                    warmup_structured_output_runtime,
-                )
+            if self.is_mistral_tokenizer:
+                from vllm.v1.structured_output import warmup_structured_output_runtime
 
                 warmup_structured_output_runtime(self.config, self.tokenizer)
         except Exception:
@@ -436,7 +434,7 @@ class BaseRenderer(ABC, Generic[_T]):
     def start_structured_output_warmup_in_background(self) -> None:
         """Warm structured-output state while the engine core initializes."""
         if (
-            self.tokenizer is None
+            not self.is_mistral_tokenizer
             or self._structured_output_warmup_done
             or self._structured_output_warmup_future is not None
         ):

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import importlib
 import multiprocessing
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -42,41 +41,14 @@ logger = init_logger(__name__)
 
 def warmup_structured_output_runtime(
     vllm_config: VllmConfig,
-    tokenizer: TokenizerLike | None = None,
+    tokenizer: TokenizerLike | None,
 ) -> None:
-    """Pre-initialize tokenizer-backed structured-output state.
-
-    `SamplingParams._validate_structured_outputs` imports the structured-output
-    backends lazily, and Mistral Tekken tokenizers build an `llguidance`
-    tokenizer on first use. Both the API server validation path and the engine
-    core `GuidanceBackend` path pay that per-process cost on the first request
-    unless it is warmed while the engine starts.
-    """
-    model_config = vllm_config.model_config
-    if model_config is None or model_config.skip_tokenizer_init:
-        return
-    if tokenizer is None:
-        tokenizer = cached_tokenizer_from_config(model_config)
-    if tokenizer is None:
-        return
-
-    # Warm the backend modules imported by SamplingParams validation.
-    guidance = importlib.import_module(
-        "vllm.v1.structured_output.backend_guidance"
-    )
-    importlib.import_module("vllm.v1.structured_output.backend_outlines")
-    importlib.import_module("vllm.v1.structured_output.backend_xgrammar")
-    # Resolve the lazy llguidance handle used by guidance validation.
-    _ = guidance.llguidance.LLMatcher
-
-    backend_name = getattr(vllm_config.structured_outputs_config, "backend", "auto")
+    """Build the shared Tekken grammar tokenizer once in each process."""
     if (
-        backend_name in ("auto", "guidance")
-        and is_mistral_tokenizer(tokenizer)
-        and getattr(tokenizer, "is_tekken", False)
+        is_mistral_tokenizer(tokenizer)
+        and tokenizer.is_tekken
+        and vllm_config.structured_outputs_config.backend in ("auto", "guidance")
     ):
-        # Mistral chat requests carry a parser-generated Lark grammar, which
-        # validation and GuidanceBackend compile through llguidance.
         _ = tokenizer.llg_tokenizer
 
 
@@ -137,6 +109,10 @@ class StructuredOutputManager:
             self.tokenizer = cached_tokenizer_from_config(
                 model_config=self.vllm_config.model_config
             )
+            try:
+                warmup_structured_output_runtime(vllm_config, self.tokenizer)
+            except Exception:
+                logger.warning("Structured output warmup failed", exc_info=True)
             reasoning_parser_plugin = (
                 self.vllm_config.structured_outputs_config.reasoning_parser_plugin
             )
