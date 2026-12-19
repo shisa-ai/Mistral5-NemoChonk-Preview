@@ -193,6 +193,60 @@ def test_draft_weight_update_loads_lm_head(
     assert LogitsProcessor(VOCAB)(draft_head, hidden).isfinite().all()
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(120), reason="SM12x MXFP8"
+)
+def test_mxfp8_target_refreshes_only_on_head_load(dist_init, tmp_path):
+    from transformers import LlamaConfig
+
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        restore_quantized_lm_heads,
+        share_source_lm_heads,
+        stash_lm_head_source_weight,
+    )
+    from vllm.model_executor.layers.quantization.online.mxfp8 import (
+        Mxfp8OnlineLinearMethod,
+    )
+    from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    config = VllmConfig(model_config=ModelConfig(model=str(tmp_path), dtype="bfloat16"))
+    with (
+        set_current_vllm_config(config),
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        head = ParallelLMHead(
+            4096, HIDDEN, quant_method=Mxfp8OnlineLinearMethod(), disable_tp=True
+        )
+        record_metadata_for_reloading(head)
+        weight = torch.randn(
+            4096, HIDDEN, generator=torch.Generator(device="cuda").manual_seed(7)
+        )
+        stash_lm_head_source_weight(head, weight)
+        head.weight.weight_loader(head.weight, weight)
+        finalize_layerwise_processing(head, config.model_config)
+        draft = torch.nn.Module()
+        draft.lm_head = quantized_lm_head_copy(head, "nvfp4")
+        original = draft.lm_head.weight.clone()
+        ptrs = {k: t.data_ptr() for k, t in _tensors(draft.lm_head).items()}
+        for update in (False, True):
+            share_source_lm_heads(draft)
+            initialize_layerwise_reload(draft)
+            if update:
+                stash_lm_head_source_weight(head, -weight)
+                head.weight.weight_loader(head.weight, -weight)
+            finalize_layerwise_reload(draft, config.model_config)
+            restore_quantized_lm_heads(draft)
+            assert torch.equal(original, draft.lm_head.weight) is not update
+            assert {k: t.data_ptr() for k, t in _tensors(draft.lm_head).items()} == ptrs
+        head.weight.copy_(torch.zeros_like(head.weight))
+        with pytest.raises(ValueError, match="source"):
+            refresh_quantized_lm_heads(draft)
+
+
 @requires_cuda
 @requires_nvfp4
 def test_layerwise_reload_of_drafter_keeps_copy(

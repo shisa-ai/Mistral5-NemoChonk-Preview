@@ -18,6 +18,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     mxfp4_mxfp8_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingExpertsBase,
     HummingGroupedExperts,
     HummingIndexedExperts,
     get_humming_moe_gemm_type,
@@ -36,9 +37,7 @@ from vllm.model_executor.layers.quantization.online.mxfp4 import (
     _quantize_mxfp4_moe_weight,
 )
 from vllm.model_executor.layers.quantization.utils.humming import (
-    convert_to_humming_moe_kernel_format,
     get_humming_moe_quant_config,
-    humming_moe_input_schema,
     stage_moe_weights_for_humming,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -379,22 +378,12 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 )
                 cast("Any", layer)._already_called_process_weights_after_loading = True
                 return
-            assert info.src_format == "model", (
-                "Packed ML5 updates require exact-name layerwise model-format loading"
-            )
-            parameters, _ = info.kernel_tensors
-            for name in (
-                "w13_weight",
-                "w2_weight",
-                "w13_weight_scale",
-                "w2_weight_scale",
+            if (
+                info.load_numel_total is not None
+                and info.load_numel < info.load_numel_total
             ):
-                parameter = parameters[name]
-                assert isinstance(parameter, torch.nn.Parameter), (
-                    f"Missing stable CuTe parameter {name}"
-                )
-                layer.register_parameter(name, parameter)
-            prepare_ml5_mxfp4_routed_experts(layer, w13, w2, w13_scale, w2_scale)
+                raise ValueError("Incomplete packed ML5 expert weights or scales")
+            self._reload_packed(layer, w13, w2, w13_scale, w2_scale)
             cast("Any", layer)._already_called_process_weights_after_loading = True
             return
         assert w13.dtype == w2.dtype == torch.bfloat16, (
@@ -406,6 +395,25 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         self._setup_kernel(layer, w13_weight, w2_weight, w13_scale, w2_scale)
         self.release_requantization_source_weights(layer)
         cast("Any", layer)._already_called_process_weights_after_loading = True
+
+    def _reload_packed(
+        self,
+        layer: RoutedExperts,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+    ) -> None:
+        kernel_tensors = get_layerwise_info(layer).kernel_tensors
+        assert kernel_tensors is not None
+        parameters, _ = kernel_tensors
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            parameter = parameters[name]
+            assert isinstance(parameter, torch.nn.Parameter), (
+                f"Missing stable CuTe parameter {name}"
+            )
+            layer.register_parameter(name, parameter)
+        prepare_ml5_mxfp4_routed_experts(layer, w13, w2, w13_scale, w2_scale)
 
 
 class MistralSm120HummingMxfp4MoEMethod(MistralMxfp4Mxfp8BF16MoEMethod):
@@ -460,14 +468,8 @@ class MistralSm120HummingMxfp4MoEMethod(MistralMxfp4Mxfp8BF16MoEMethod):
         info.restore_device = restore_device
         info.stage_on_cpu = False
 
-        stage_moe_weights_for_humming(
+        self._reload_packed(
             layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
-        )
-        convert_to_humming_moe_kernel_format(
-            layer,
-            quant_config={"quant_method": "mxfp4"},
-            input_schema=humming_moe_input_schema(kMxfp8Dynamic),
-            allow_input_schema_fallback=False,
         )
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         self.moe_kernel = make_mxfp4_moe_kernel(
@@ -480,9 +482,21 @@ class MistralSm120HummingMxfp4MoEMethod(MistralMxfp4Mxfp8BF16MoEMethod):
         self.moe_kernel.fused_experts.keep_constants(layer)
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
-    def get_fused_moe_quant_config(
-        self, layer: RoutedExperts
-    ) -> FusedMoEQuantConfig:
+    def _reload_packed(
+        self,
+        layer: RoutedExperts,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+    ) -> None:
+        # Repack on the materialized layer. The layerwise loader copies these
+        # tensors back into the original kernel's captured weights and scales.
+        HummingExpertsBase.prepare_mxfp4_weights(
+            layer, w13, w2, w13_scale, w2_scale, None, None, kMxfp8Dynamic
+        )
+
+    def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         return get_humming_moe_quant_config(layer)
 
 

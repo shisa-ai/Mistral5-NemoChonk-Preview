@@ -1299,6 +1299,90 @@ def test_ml5_sm120_humming_expert_contract(packed, default_vllm_config):
         MistralSm120HummingMxfp4MoEMethod(moe=config, packed=packed)
 
 
+def test_ml5_sm120_humming_packed_reload(default_vllm_config, dist_init):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.model_loader.reload import (
+        finalize_layerwise_processing,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_device_capability_family(120):
+        pytest.skip("SM12x Humming experts")
+    params = _ml5_flash_params()
+    params["converted"] = {"PackMxfp4RoutedExperts": True}
+    quant = MistralModelOptMxfp4Mxfp8RoutedExpertsConfig.from_config(
+        adapt_config_dict(params, defaults={}).quantization_config
+    )
+
+    def create():
+        moe = make_dummy_moe_config(
+            num_experts=4,
+            experts_per_token=2,
+            hidden_dim=768,
+            intermediate_size=512,
+            activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+        )
+        manager = ExpertMapManager(
+            512, 2, 4, 0, None, moe.moe_parallel_config, "linear", False
+        )
+        layer = RoutedExperts(
+            "model.layers.0.mlp.experts",
+            torch.bfloat16,
+            moe,
+            quant,
+            manager,
+            ckpt_up_proj_name=None,
+        )
+        record_metadata_for_reloading(layer)
+        return layer
+
+    def load(layer, seed):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        for name, p in list(layer.named_parameters()):
+            shard = "w1" if name.startswith("w13") else "w2"
+            for expert in range(4):
+                data = torch.randint(
+                    120,
+                    130,
+                    p.shape[1:],
+                    generator=generator,
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
+                p.weight_loader(p, data, name, shard, expert)
+        finalize_layerwise_processing(layer, default_vllm_config.model_config)
+
+    with torch.no_grad(), torch.device("cuda"):
+        layer = create()
+        load(layer, 1)
+        original = dict(layer.named_parameters())
+        ptrs = {k: v.data_ptr() for k, v in original.items()}
+        reference = create()
+        load(reference, 2)
+        assert not torch.equal(layer.w13_weight, reference.w13_weight)
+        initialize_layerwise_reload(layer)
+        load(layer, 2)
+        for name, expected in reference.named_parameters():
+            actual = layer.get_parameter(name)
+            assert actual is original[name] and actual.data_ptr() == ptrs[name]
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), (
+                name
+            )
+
+        initialize_layerwise_reload(layer)
+        param = layer.w13_weight
+        param.weight_loader(
+            param, torch.zeros_like(param[0], device="cuda"), "w13_weight", "w1", 0
+        )
+        with pytest.raises(ValueError, match="Incomplete packed ML5"):
+            finalize_layerwise_processing(layer, default_vllm_config.model_config)
+
+
 def test_ml5_humming_clamped_relu2_supported_and_guarded():
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (

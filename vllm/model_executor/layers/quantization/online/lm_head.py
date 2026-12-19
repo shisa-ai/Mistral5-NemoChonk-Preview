@@ -324,9 +324,28 @@ def stash_lm_head_source_weight(layer: Module, weight: torch.Tensor) -> None:
     _LM_HEAD_BF16_SOURCES[layer] = weight.detach().clone()
 
 
-# Each quantized copy maps to the head it is derived from. Weak keys, and no
-# module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDictionary()
+# Only packed targets need a change check. A floating-point target may be
+# tied to an embedding written through .data, so always re-derive its copy.
+_SourceVersion = tuple[tuple[str, int, int, int], ...]
+
+
+def _packed_version(head: ParallelLMHead) -> _SourceVersion | None:
+    if isinstance(
+        head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+    ):
+        return None
+    version = []
+    for name, tensor in chain(head.named_parameters(), head.named_buffers()):
+        if tensor.is_inference():  # No version counter: cannot prove it unchanged.
+            return None
+        version.append((name, id(tensor), tensor.data_ptr(), tensor._version))
+    return tuple(version)
+
+
+# Weak keys, and no module attribute, so the copy never owns the source as a submodule.
+_SOURCES: WeakKeyDictionary[
+    Module, tuple[ParallelLMHead, str, _SourceVersion | None]
+] = WeakKeyDictionary()
 
 
 def quantized_lm_head_copy(
@@ -344,7 +363,7 @@ def quantized_lm_head_copy(
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization)
+    _SOURCES[head] = (lm_head, quantization, _packed_version(lm_head))
     logger.info(
         "Quantized a %s copy of the lm_head (%d x %d per rank).",
         quantization,
@@ -363,11 +382,22 @@ def refresh_quantized_lm_heads(model: Module) -> None:
     for module in model.modules():
         if module not in _SOURCES:
             continue
-        fresh = _quantize_copy(*_SOURCES[module])
+        source, quantization, previous = _SOURCES[module]
+        version = _packed_version(source)
+        # Layerwise updates stash fresh BF16 even when the kernel storage and
+        # version are unchanged. A draft-only update can omit the head entirely.
+        if (
+            source not in _LM_HEAD_BF16_SOURCES
+            and version is not None
+            and version == previous
+        ):
+            continue
+        fresh = _quantize_copy(source, quantization)
         for name, tensor in chain(
             fresh.named_parameters(recurse=False), fresh.named_buffers(recurse=False)
         ):
             getattr(module, name).copy_(tensor)
+        _SOURCES[module] = (source, quantization, version)
 
 
 # (parent, attribute, copy) for each copy swapped out by share_source_lm_heads.
