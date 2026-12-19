@@ -410,21 +410,18 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             chunks=chunks,
         )
 
-    def update_draft_decode_metadata(
-        self, metadata: SparseMQAMetadata
-    ) -> None:
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
         # A draft decode advances the runner's persistent query_start_loc and
         # slot mapping buffers in place. Recompute the per-token request map
         # from the device boundaries so the refresh is safe inside a CUDA
         # graph without a host sync.
         if metadata.query_start_loc is None:
             return
-        num_tokens = metadata.num_actual_tokens
         compute_token_to_req_indices(
             metadata.query_start_loc,
             metadata.token_to_req,
-            num_tokens,
-            num_tokens,
+            num_mapped_tokens=None,
+            num_tokens=metadata.num_actual_tokens,
         )
 
     def update_block_table(

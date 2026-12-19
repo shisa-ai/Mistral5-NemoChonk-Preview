@@ -37,7 +37,6 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
-    SparseMQAMetadata,
     SparseMQAMetadataBuilder,
 )
 from vllm.transformers_utils.configs.mistral import (
@@ -614,53 +613,55 @@ def test_ml5_kv_connector_and_ar_wide_geometry():
             assert 32 <= th <= 1024 and th % 32 == 0
 
 
-def test_ml5_sparse_mqa_draft_metadata_update(monkeypatch: pytest.MonkeyPatch):
-    from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa
+def test_ml5_sparse_mqa_draft_metadata_update(default_vllm_config):
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
-    for dcp_size, expected in ((1, True), (2, False)):
-        vllm_config = SimpleNamespace(
-            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
-        )
-        builder = SparseMQAMetadataBuilder(
-            SimpleNamespace(dtype=torch.bfloat16),
-            ["layer"],
-            vllm_config,
-            torch.device("cpu"),
-        )
-        assert builder.supports_draft_decode_metadata_update is expected
-
-    builder = object.__new__(SparseMQAMetadataBuilder)
-    query_start_loc = torch.tensor([0, 1, 2, 2], dtype=torch.int32)
-    token_to_req = torch.full((4,), -1, dtype=torch.int32)
-    metadata = SparseMQAMetadata(
-        num_actual_tokens=4,
-        block_table=torch.zeros((3, 1), dtype=torch.int32),
-        slot_mapping=torch.zeros(4, dtype=torch.int32),
-        token_to_req=token_to_req,
-        query_start_loc=query_start_loc,
+    spec = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    calls: list[tuple[Any, ...]] = []
+    device = torch.device("cuda")
+    builder = SparseMQAMetadataBuilder(spec, ["layer"], default_vllm_config, device)
+    assert builder.supports_draft_decode_metadata_update
+    default_vllm_config.parallel_config.decode_context_parallel_size = 2
+    dcp = SparseMQAMetadataBuilder(spec, ["layer"], default_vllm_config, device)
+    assert not dcp.supports_draft_decode_metadata_update
 
-    def fake_compute(qsl, out, num_mapped_tokens, num_tokens):
-        calls.append((qsl, out, num_mapped_tokens, num_tokens))
-        out.copy_(torch.tensor([0, 1, 2, 2], dtype=torch.int32))
-        return out[:num_tokens]
+    offsets = torch.arange(5, dtype=torch.int32, device=device)
 
-    monkeypatch.setattr(
-        sparse_mqa, "compute_token_to_req_indices", fake_compute
-    )
+    def build():
+        return builder.build(
+            0,
+            CommonAttentionMetadata(
+                query_start_loc=offsets,
+                query_start_loc_cpu=offsets.cpu(),
+                seq_lens=torch.ones(4, dtype=torch.int32, device=device),
+                num_reqs=4,
+                num_actual_tokens=4,
+                max_query_len=1,
+                max_seq_len=1,
+                block_table_tensor=torch.zeros(4, 1, dtype=torch.int32, device=device),
+                slot_mapping=torch.arange(4, device=device),
+            ),
+        )
+
+    metadata = build()
     builder.update_draft_decode_metadata(metadata)
-    assert len(calls) == 1
-    assert calls[0][0] is query_start_loc
-    assert calls[0][1] is token_to_req
-    assert calls[0][2:] == (4, 4)
-    assert token_to_req.tolist() == [0, 1, 2, 2]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        builder.update_draft_decode_metadata(metadata)
+    for live in (3, 2, 1, 0, 4):
+        offsets.copy_(torch.arange(5, device=device).clamp_max(live))
+        graph.replay()
+        # build() reuses the same backing buffer.
+        refreshed = metadata.token_to_req.clone()
+        assert torch.equal(refreshed, build().token_to_req)
+        assert refreshed.tolist() == list(range(live)) + [0] * (4 - live)
 
-    # Metadata built without a query_start_loc stays untouched.
     metadata.query_start_loc = None
+    offsets.zero_()
     builder.update_draft_decode_metadata(metadata)
-    assert len(calls) == 1
+    assert metadata.token_to_req.tolist() == [0, 1, 2, 3]
 
 
 # Model-variant coverage: behavior that differs between ML5 nano and flash, and
