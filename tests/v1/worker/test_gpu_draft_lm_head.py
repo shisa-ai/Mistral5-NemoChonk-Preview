@@ -219,3 +219,60 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     assert after.keys() == before.keys()
     for name, tensor in before.items():
         assert torch.equal(after[name], tensor), name
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("quantization", "min_top1"),
+    [("fp8", 0.9), pytest.param("nvfp4", 0.75, marks=requires_nvfp4)],
+)
+def test_quantized_draft_head_with_fp32_target_head(
+    default_vllm_config, dist_init, monkeypatch, quantization, min_top1
+):
+    """With an fp32 target head (`head_dtype=float32`), the drafter's quantized
+    copy runs its own kernel and returns fp32 logits like the target head."""
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import share_target_lm_head
+
+    head = _target_head(monkeypatch)
+    logits_processor = LogitsProcessor(VOCAB)
+    logits_processor.head_dtype = torch.float32
+    drafter = torch.nn.Module()
+
+    draft_head = share_target_lm_head(drafter, head, quantization)
+    hidden = torch.randn(2048, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = logits_processor(head, hidden)
+    out = logits_processor(draft_head, hidden)
+    assert ref.dtype == out.dtype == torch.float32
+    assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("quantization", "min_top1"),
+    [("fp8", 0.9), pytest.param("nvfp4", 0.75, marks=requires_nvfp4)],
+)
+def test_quantized_target_head_copy_uses_stashed_source(
+    default_vllm_config, dist_init, monkeypatch, quantization, min_top1
+):
+    """A quantized target lm_head can seed a draft copy from its stashed bf16
+    source weight, without retaining that source after the copy is built."""
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        _LM_HEAD_BF16_SOURCES,
+        quantized_lm_head_copy,
+        stash_lm_head_source_weight,
+    )
+
+    head = _target_head(monkeypatch)
+    hidden = torch.randn(2048, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    logits_processor = LogitsProcessor(VOCAB)
+    ref = logits_processor(head, hidden)
+
+    stash_lm_head_source_weight(head, head.weight)
+    # Simulate the target head after online quantization replaced its weight.
+    head.quant_method = object()
+    head.weight = torch.nn.Parameter(torch.empty(0, device="cuda"))
+
+    draft_head = quantized_lm_head_copy(head, quantization)
+    assert head not in _LM_HEAD_BF16_SOURCES
+    out = logits_processor(draft_head, hidden)
+    assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1

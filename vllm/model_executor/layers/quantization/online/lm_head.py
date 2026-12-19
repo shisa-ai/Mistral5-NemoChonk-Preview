@@ -276,20 +276,23 @@ def lm_head_padding_size(tp_size: int) -> int:
 
 
 def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:
+    source_weight = _LM_HEAD_BF16_SOURCES.get(lm_head)
+    if isinstance(
+        lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+    ):
+        source_weight = lm_head.weight
     if (
-        not isinstance(
-            lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
-        )
+        source_weight is None
         or getattr(lm_head, "bias", None) is not None
-        or lm_head.weight.dtype not in (torch.float16, torch.bfloat16)
+        or source_weight.dtype not in (torch.float16, torch.bfloat16)
     ):
         raise ValueError(
             "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
-            "without bias."
+            "without bias, or a stored bf16 source for a quantized target lm_head."
         )
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
-    dtype = lm_head.weight.dtype
+    dtype = source_weight.dtype
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
             lm_head.num_embeddings,
@@ -302,14 +305,23 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
             quant_method=_LM_HEAD_METHODS[quantization](),
         )
     # Never loaded: a new param sharing the source storage, never a copy of it.
-    head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
+    head.weight = torch.nn.Parameter(source_weight.data, requires_grad=False)
     head.quant_method.process_weights_after_loading(head)
+    _LM_HEAD_BF16_SOURCES.pop(lm_head, None)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
     for param in head.parameters(recurse=False):
         if hasattr(param, "weight_loader"):
             del param.weight_loader
     return head
+
+
+_LM_HEAD_BF16_SOURCES: WeakKeyDictionary[Module, torch.Tensor] = WeakKeyDictionary()
+
+
+def stash_lm_head_source_weight(layer: Module, weight: torch.Tensor) -> None:
+    """Keep a quantized target lm_head's bf16 source until a draft copy uses it."""
+    _LM_HEAD_BF16_SOURCES[layer] = weight.detach().clone()
 
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
