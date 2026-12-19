@@ -25,10 +25,18 @@ def _select_gdp_decode_config(
     num_seqs: int,
     hv: int,
     sm_count: int = 0,
+    num_tokens: int = 1,
 ) -> tuple[int, int, int]:
     """Select (BV, num_warps, num_stages) without runtime autotune state copies."""
     if v_dim < 16:
         return 16, 1, 2
+    # Measured on SM120 (RTX PRO 6000 Blackwell, 188 SMs): BV=8, 1 warp is
+    # fastest across batch sizes 1..32 and MTP widths 1..4; BV=32, 1 warp wins
+    # once a batch reaches 192 total decode tokens (e.g. 64 requests x width 3+).
+    if sm_count >= 160 and v_dim >= 64 and v_dim % 8 == 0:
+        if num_tokens >= 192:
+            return 32, 1, 2
+        return 8, 1, 2
     if num_seqs * hv > 256 and v_dim >= 32:
         return 32, 2, 2
     # On high-SM GPUs (e.g. SM80/SM90/SM100/SM120), BV=16 can leave SMs idle at
@@ -296,7 +304,9 @@ def fused_recurrent_gdp_decode(
     lb_val = float(decay_lower_bound) if has_lb else 0.0
 
     sm_count = _device_sm_count(q.device.index or 0) if q.is_cuda else 0
-    bv, num_warps, num_stages = _select_gdp_decode_config(v_dim, num_seqs, hv, sm_count)
+    bv, num_warps, num_stages = _select_gdp_decode_config(
+        v_dim, num_seqs, hv, sm_count, total_tokens
+    )
     grid = (triton.cdiv(v_dim, bv), num_seqs * hv)
     fused_recurrent_gdp_decode_kernel[grid](
         q=q,

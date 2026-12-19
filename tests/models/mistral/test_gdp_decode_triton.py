@@ -543,10 +543,13 @@ def test_high_sm_bv8_tile_selection_and_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     select = gdp_decode_mod._select_gdp_decode_config
-    # Wide GPUs (e.g. 188 SMs) pick BV=8 at BS=1 (96 < 188) and BV=16 at BS=2.
+    # Wide SM120 GPUs (e.g. 188 SMs) use BV=8 across batch sizes up to 32;
+    # 192+ total decode tokens switch to BV=32 with one warp.
     assert select(64, 1, 24, sm_count=188) == (8, 1, 2)
-    assert select(64, 2, 24, sm_count=188) == (16, 1, 2)
-    assert select(64, 32, 24, sm_count=188) == (32, 2, 2)
+    assert select(64, 2, 24, sm_count=188) == (8, 1, 2)
+    assert select(64, 32, 24, sm_count=188) == (8, 1, 2)
+    assert select(64, 64, 24, sm_count=188, num_tokens=192) == (32, 1, 2)
+    assert select(64, 64, 24, sm_count=188, num_tokens=128) == (8, 1, 2)
     # Narrower GPUs (24 or 58 SMs) stay on BV=16 at BS=1.
     assert select(64, 1, 24, sm_count=24) == (16, 1, 2)
     assert select(64, 1, 24, sm_count=58) == (16, 1, 2)
