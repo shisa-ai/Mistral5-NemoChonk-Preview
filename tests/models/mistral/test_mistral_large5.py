@@ -37,6 +37,8 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
+    SparseMQAMetadata,
+    SparseMQAMetadataBuilder,
 )
 from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
@@ -610,6 +612,55 @@ def test_ml5_kv_connector_and_ar_wide_geometry():
             _, cs, th = pick_geometry(hidden_size, num_tokens)
             assert cs in (1, 2, 4, 8)
             assert 32 <= th <= 1024 and th % 32 == 0
+
+
+def test_ml5_sparse_mqa_draft_metadata_update(monkeypatch: pytest.MonkeyPatch):
+    from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa
+
+    for dcp_size, expected in ((1, True), (2, False)):
+        vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        )
+        builder = SparseMQAMetadataBuilder(
+            SimpleNamespace(dtype=torch.bfloat16),
+            ["layer"],
+            vllm_config,
+            torch.device("cpu"),
+        )
+        assert builder.supports_draft_decode_metadata_update is expected
+
+    builder = object.__new__(SparseMQAMetadataBuilder)
+    query_start_loc = torch.tensor([0, 1, 2, 2], dtype=torch.int32)
+    token_to_req = torch.full((4,), -1, dtype=torch.int32)
+    metadata = SparseMQAMetadata(
+        num_actual_tokens=4,
+        block_table=torch.zeros((3, 1), dtype=torch.int32),
+        slot_mapping=torch.zeros(4, dtype=torch.int32),
+        token_to_req=token_to_req,
+        query_start_loc=query_start_loc,
+    )
+    calls: list[tuple[Any, ...]] = []
+
+    def fake_compute(qsl, out, num_mapped_tokens, num_tokens):
+        calls.append((qsl, out, num_mapped_tokens, num_tokens))
+        out.copy_(torch.tensor([0, 1, 2, 2], dtype=torch.int32))
+        return out[:num_tokens]
+
+    monkeypatch.setattr(
+        sparse_mqa, "compute_token_to_req_indices", fake_compute
+    )
+    builder.update_draft_decode_metadata(metadata)
+    assert len(calls) == 1
+    assert calls[0][0] is query_start_loc
+    assert calls[0][1] is token_to_req
+    assert calls[0][2:] == (4, 4)
+    assert token_to_req.tolist() == [0, 1, 2, 2]
+
+    # Metadata built without a query_start_loc stays untouched.
+    metadata.query_start_loc = None
+    builder.update_draft_decode_metadata(metadata)
+    assert len(calls) == 1
 
 
 # Model-variant coverage: behavior that differs between ML5 nano and flash, and

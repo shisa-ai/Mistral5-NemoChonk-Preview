@@ -81,6 +81,7 @@ from vllm.v1.attention.backends.utils import (
     split_prefill_chunks,
 )
 from vllm.v1.attention.ops.dcp import MLADCPManager
+from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -263,6 +264,7 @@ class SparseMQAMetadata(AttentionMetadata):
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     token_to_req: torch.Tensor
+    query_start_loc: torch.Tensor | None = None
     # FP8 cache only: tokens on the FP8 kernel come first (decodes and short
     # prefills of long contexts), then those on the workspace.
     num_fp8_tokens: int = 0
@@ -282,6 +284,9 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        # Decode metadata only needs the per-token request map refreshed; the
+        # block table and slot mapping are views of persistent runner buffers.
+        self.supports_draft_decode_metadata_update = self.dcp_size == 1
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -316,6 +321,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             token_to_req=common_attn_metadata.token_to_req_indices(
                 self.token_to_req_buffer
             ),
+            query_start_loc=common_attn_metadata.query_start_loc,
         )
         # The workspace route reads whole contexts, which DCP shards.
         if not self.is_fp8 or self.dcp_size > 1:
@@ -402,6 +408,23 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             request_ids=request_ids_cpu.pin_memory().to(self.device, non_blocking=True),
             workspace_starts=workspace_starts,
             chunks=chunks,
+        )
+
+    def update_draft_decode_metadata(
+        self, metadata: SparseMQAMetadata
+    ) -> None:
+        # A draft decode advances the runner's persistent query_start_loc and
+        # slot mapping buffers in place. Recompute the per-token request map
+        # from the device boundaries so the refresh is safe inside a CUDA
+        # graph without a host sync.
+        if metadata.query_start_loc is None:
+            return
+        num_tokens = metadata.num_actual_tokens
+        compute_token_to_req_indices(
+            metadata.query_start_loc,
+            metadata.token_to_req,
+            num_tokens,
+            num_tokens,
         )
 
     def update_block_table(
