@@ -16,9 +16,15 @@ decode parallelism, and natural-log LSE output with `+inf` on empty rows
 """
 
 import functools
+from collections.abc import Iterator
 
 import torch
 
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
@@ -739,6 +745,64 @@ def _block_h_for(num_heads: int) -> int:
     return min(64, max(16, triton.next_power_of_2(num_heads)))
 
 
+def _bf16_split_warmup_inputs(
+    *, num_heads: int, index_topk: int
+) -> Iterator[dict[str, object]]:
+    # Token count affects only the grid and the split count. One row per
+    # split count covers the aligned QKV projection and BF16 workspace strides.
+    groups = triton.cdiv(num_heads, _block_h_for(num_heads))
+    sm_count = num_compute_units(torch.accelerator.current_device_index())
+    max_splits = _choose_num_kv_splits(1, groups, index_topk, sm_count)
+    for splits in _KV_SPLITS_CANDIDATES:
+        if 1 < splits <= max_splits:
+            yield dict(
+                q=TritonWarmupTensor(torch.bfloat16, shape=(1, num_heads, _HEAD_DIM)),
+                kv=TritonWarmupTensor(torch.bfloat16, shape=(1, 1, 2 * _HEAD_DIM)),
+                indices=TritonWarmupTensor(torch.int32, shape=(1, 1, index_topk)),
+                topk_length=TritonWarmupTensor(torch.int32),
+                mid_out=TritonWarmupTensor(
+                    torch.float32, shape=(1, num_heads, splits, _HEAD_DIM)
+                ),
+                mid_lse=TritonWarmupTensor(torch.float32, shape=(1, num_heads, splits)),
+                mid_max=TritonWarmupTensor(torch.float32),
+                sm_scale_log2=1.0,
+            )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_sparse_mqa_bf16_split_kernel, warmup_inputs=_bf16_split_warmup_inputs
+)
+def sparse_mqa_bf16_split(
+    q, kv, indices, topk_length, mid_out, mid_lse, mid_max, sm_scale_log2
+) -> DispatchSpec:
+    tokens, heads, splits, _ = mid_out.shape
+    block_h = _block_h_for(heads)
+    return (tokens, triton.cdiv(heads, block_h), splits), dict(
+        topk_length_ptr=topk_length if topk_length is not None else q,
+        seq_kv=kv.shape[0],
+        h_q=heads,
+        index_topk=indices.shape[2],
+        stride_q_token=q.stride(0),
+        stride_q_head=q.stride(1),
+        stride_kv_token=kv.stride(0),
+        stride_indices_token=indices.stride(0),
+        stride_mid_token=mid_out.stride(0),
+        stride_mid_head=mid_out.stride(1),
+        stride_mid_split=mid_out.stride(2),
+        stride_mlse_token=mid_lse.stride(0),
+        stride_mlse_head=mid_lse.stride(1),
+        stride_mlse_split=mid_lse.stride(2),
+        NUM_KV_SPLITS=splits,
+        BLOCK_H=block_h,
+        BLOCK_N=_BLOCK_N,
+        HEAD_DIM=_HEAD_DIM,
+        HAS_TOPK_LENGTH=topk_length is not None,
+        LOGE2_VAL=LOGE2,
+        num_warps=4 if block_h <= 32 else 8,
+        num_stages=2,
+    )
+
+
 def _run_sparse_mqa(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -891,9 +955,8 @@ def _run_sparse_mqa(
     )
     mid_lse = torch.empty((s_q, h_q, num_splits), dtype=torch.float32, device=q.device)
     mid_max = torch.empty((s_q, h_q, num_splits), dtype=torch.float32, device=q.device)
-    split_grid = (s_q, num_head_groups, num_splits)
     if is_fp8:
-        _sparse_mqa_fp8_split_kernel[split_grid](
+        _sparse_mqa_fp8_split_kernel[(s_q, num_head_groups, num_splits)](
             q,
             kv.view(torch.float8_e4m3fn),
             kv,
@@ -926,36 +989,8 @@ def _run_sparse_mqa(
             num_stages=2,
         )
     else:
-        _sparse_mqa_bf16_split_kernel[split_grid](
-            q,
-            kv,
-            indices,
-            topk_len_arg,
-            mid_out,
-            mid_lse,
-            mid_max,
-            kv.shape[0],
-            h_q,
-            index_topk,
-            q.stride(0),
-            q.stride(1),
-            kv.stride(0),
-            indices.stride(0),
-            mid_out.stride(0),
-            mid_out.stride(1),
-            mid_out.stride(2),
-            mid_lse.stride(0),
-            mid_lse.stride(1),
-            mid_lse.stride(2),
-            sm_scale_log2,
-            NUM_KV_SPLITS=num_splits,
-            BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
-            HEAD_DIM=_HEAD_DIM,
-            HAS_TOPK_LENGTH=has_topk_length,
-            LOGE2_VAL=LOGE2,
-            num_warps=num_warps,
-            num_stages=2,
+        sparse_mqa_bf16_split(
+            q, kv, indices, topk_length, mid_out, mid_lse, mid_max, sm_scale_log2
         )
 
     num_dv_tiles = _HEAD_DIM // _MERGE_BLOCK_DV

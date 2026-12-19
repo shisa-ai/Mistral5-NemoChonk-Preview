@@ -49,6 +49,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     write_fp8_rows,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+    sparse_mqa_bf16_split,
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fp8_gather_bf16,
     triton_sparse_mqa_fwd,
@@ -518,6 +519,16 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             # Reserve it now, so that the memory profile counts it.
             current_workspace_manager().get_simultaneous(self.workspace_spec)
             text_config = vllm_config.model_config.hf_text_config
+            # Decode capture warms FP8 splits; long prefills don't split at all.
+            if (
+                vllm_config.kernel_config.enable_jit_warmup
+                and self.dcp_world_size == 1
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+            ):
+                sparse_mqa_bf16_split.register_warmup(
+                    num_heads=num_heads, index_topk=text_config.index_topk
+                )
             self.fp8_kv_cache_scale_floor = float(
                 getattr(text_config, "dsa_fp8_kv_cache_scale_floor", 0.0)
             )

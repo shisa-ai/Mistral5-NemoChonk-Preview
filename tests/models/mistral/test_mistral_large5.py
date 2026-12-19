@@ -3,6 +3,7 @@
 """Unit tests for vLLM-native Mistral Large 5 config, pattern, and weight mapping."""
 
 import copy
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -824,6 +825,49 @@ def test_ml5_cake_gdp_call_passes_decay_lower_bound_only_when_set(
         assert "decay_lower_bound" not in calls[0]
     else:
         assert calls[0]["decay_lower_bound"] == decay_lower_bound
+
+
+def test_ml5_sparse_mqa_short_prefill_warmup(
+    default_vllm_config, workspace_init, tmp_path, monkeypatch
+):
+    """FP8 decode warms the merge, but short prefills split the BF16 workspace."""
+    from vllm.config import ModelConfig
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import SparseMQAImpl
+    from vllm.platforms import current_platform
+    from vllm.triton_utils import triton
+
+    if not current_platform.is_device_capability_family(120):
+        pytest.skip("SM12x sparse MQA warmup")
+    params = _ml5_nano_params(with_vision=False)
+    params.pop("dtype")
+    params["max_position_embeddings"] = 4096
+    (tmp_path / "params.json").write_text(json.dumps(params))
+    default_vllm_config.model_config = ModelConfig(
+        model=str(tmp_path), config_format="mistral", skip_tokenizer_init=True
+    )
+    default_vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 2
+    registry = JitWarmupRegistry(default_vllm_config)
+    with registry.activate():
+        impl = SparseMQAImpl(16, 256, 1 / 16, 1, kv_cache_dtype="fp8_ds_mla")
+    registry.warmup()
+
+    compiled = []
+
+    def record_compile(*, fn, **kwargs):
+        compiled.append(fn.name)
+
+    monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", record_compile)
+    with torch.device("cuda"):
+        kv = torch.ones(1, 1, 512, dtype=torch.bfloat16)
+        # Exercise 16, 8, 4 and 2 splits on the 188-SM card.
+        for tokens in (8, 26, 128, 256):
+            q = torch.zeros(tokens, 18, 256, dtype=torch.bfloat16)[:, :16]
+            indices = torch.zeros(tokens, 1, 2048, dtype=torch.int32)
+            lengths = torch.ones(tokens + 1, dtype=torch.int32)[1:]
+            out, _, _ = impl.prefill_kernel(q, kv, indices, impl.scale, None, lengths)
+            assert torch.equal(out, torch.ones_like(q))
+    assert "_sparse_mqa_bf16_split_kernel" not in compiled
 
 
 def test_ml5_sparse_mqa_sm100_kernel_selection():

@@ -86,6 +86,8 @@ async def stream(client, repetitions, limit, first=None):
             if line == "data: [DONE]":
                 break
             data = json.loads(line[6:])
+            if "error" in data:
+                raise RuntimeError(f"Server error during stream: {data['error']}")
             if data.get("usage"):
                 usage = data["usage"]
             for choice in data["choices"]:
