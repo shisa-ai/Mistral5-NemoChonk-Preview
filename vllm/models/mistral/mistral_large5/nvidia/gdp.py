@@ -55,6 +55,9 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
 )
+from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton import (
+    fused_recurrent_gdp_decode,
+)
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
@@ -62,7 +65,6 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_paral
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
-    fused_recurrent_gated_delta_rule,
 )
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
     _LAYER_NORM_FWD_KERNEL,
@@ -485,30 +487,18 @@ def gated_delta_net_decode(
             accepted token. None starts from column 0.
 
     """
-    num_householder = k.shape[2]
-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
-    # The recurrent kernel stores the state after every step, at the step's index:
-    # repeat each token's slot over its Householder steps so that the slot ends
-    # with the state after the token's last update.
-    output, _ = fused_recurrent_gated_delta_rule(
+    return fused_recurrent_gdp_decode(
         q=q,
         k=k,
         v=v,
+        ssm_state=ssm_state,
+        state_indices=state_indices,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted_tokens,
         g=g,
         beta=beta,
-        initial_state=ssm_state,
-        inplace_final_state=True,
-        cu_seqlens=query_start_loc * num_householder,
-        ssm_state_indices=state_indices.repeat_interleave(num_householder, dim=1),
-        # In steps: the last Householder step of the last accepted token.
-        num_accepted_tokens=(
-            None
-            if num_accepted_tokens is None
-            else num_accepted_tokens * num_householder
-        ),
         use_qk_l2norm_in_kernel=True,
     )
-    return output[0].unflatten(0, (-1, num_householder))[:, -1]
 
 
 def cake_window_slots(
@@ -1390,19 +1380,21 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 window_slots,
             )
             return
-        g, beta = self._gates(decay, beta_logits)
-        output.copy_(
-            gated_delta_net_decode(
-                q,
-                k,
-                v,
-                g,
-                beta,
-                ssm_state,
-                state_indices,
-                query_start_loc,
-                num_accepted_tokens,
-            )
+        fused_recurrent_gdp_decode(
+            q=q,
+            k=k,
+            v=v,
+            ssm_state=ssm_state,
+            state_indices=state_indices,
+            query_start_loc=query_start_loc,
+            num_accepted_tokens=num_accepted_tokens,
+            decay=decay,
+            beta_logits=beta_logits,
+            a_log=self.A_log,
+            dt_bias=self.dt_bias,
+            decay_lower_bound=self.decay_lower_bound,
+            out=output,
+            use_qk_l2norm_in_kernel=True,
         )
 
     def _forward_non_spec(
