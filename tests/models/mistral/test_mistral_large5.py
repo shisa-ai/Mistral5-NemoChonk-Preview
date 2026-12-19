@@ -614,20 +614,30 @@ def test_ml5_kv_connector_and_ar_wide_geometry():
             assert 32 <= th <= 1024 and th % 32 == 0
 
 
-def test_ml5_sparse_mqa_draft_metadata_update(default_vllm_config):
-    from vllm.v1.attention.backend import CommonAttentionMetadata
+def _ml5_sparse_mqa_builder(config, device):
     from vllm.v1.kv_cache_interface import AttentionSpec
 
     spec = AttentionSpec(
-        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        block_size=64, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
     )
-    device = torch.device("cuda")
-    builder = SparseMQAMetadataBuilder(spec, ["layer"], default_vllm_config, device)
+    return SparseMQAMetadataBuilder(spec, ["layer"], config, device)
+
+
+def test_ml5_sparse_mqa_draft_update_support(default_vllm_config):
+    device = torch.device("cpu")
+    builder = _ml5_sparse_mqa_builder(default_vllm_config, device)
     assert builder.supports_draft_decode_metadata_update
     default_vllm_config.parallel_config.decode_context_parallel_size = 2
-    dcp = SparseMQAMetadataBuilder(spec, ["layer"], default_vllm_config, device)
+    dcp = _ml5_sparse_mqa_builder(default_vllm_config, device)
     assert not dcp.supports_draft_decode_metadata_update
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+def test_ml5_sparse_mqa_draft_metadata_update(default_vllm_config):
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    device = torch.device("cuda")
+    builder = _ml5_sparse_mqa_builder(default_vllm_config, device)
     offsets = torch.arange(5, dtype=torch.int32, device=device)
 
     def build():

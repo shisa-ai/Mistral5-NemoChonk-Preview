@@ -7,11 +7,11 @@
 
 This is an initial effort to juice up performance and get a little more "brrrr" out of the reference code.
 
-All numbers below are measured on one SM120 GPU (RTX PRO 6000 Blackwell 96 GiB), single server, no contention, at `--max-model-len 32768`, with `temperature=0`, `reasoning_effort=low`, and the [How to run](#how-to-run) configuration. TTFT and ITL are measured client-side from the streaming OpenAI-compatible API.
+Each server uses one SM120 GPU (RTX PRO 6000 Blackwell 96 GiB) at `--max-model-len 32768`, with `temperature=0` and `reasoning_effort=low`. TTFT (time to first token) and ITL (inter-token latency) are measured client-side from the streaming OpenAI-compatible API. For the current configuration, see [SM120 regression checks](#sm120-regression-checks-2026-12-20) and [How to run](#how-to-run).
 
 **Before** is the early SM120 bring-up: Humming linear backend, MTP depth 3, and SM120 Humming MXFP4 routed experts, but no online MXFP8 targets and before the SM120 skinny-GEMM, low-latency BF16 gate/decay, FLA decode-tiling, and parser-cache tuning.
 
-**After** is this fork's initial 2026-12-18 tuned configuration; see [Final matched validation](#final-matched-validation-2026-12-19) for the later PR #15 fused GDP decode, compact graphs, draft NVFP4 copy, and MXFP4 target switch.
+**After** is this fork's initial 2026-12-18 tuned configuration; see [Matched validation](#matched-validation-2026-12-19) for the later PR #15 fused GDP decode, compact graphs, draft NVFP4 copy, and MXFP4 target switch.
 
 ### Decode (single stream, 25-token prompt, 128 output tokens)
 
@@ -45,9 +45,30 @@ TTFT is prefill-only; the 1,624-token row comes from the long prompt in the deco
 
 The GDP decode kernel runs 24 heads with `K=128`, `V=64`, and an FP32 recurrent state. On SM120, changing the value tile from `BV=32` to `BV=8` spreads the same state work over 4× more blocks: **24.57 µs → 12.29 µs per layer** for the 4-token speculative window (12 Householder steps) under CUDA graph replay.
 
-### Final matched validation (2026-12-19)
+### Matched validation (2026-12-19)
 
 The fork now carries PR #15's fused Triton GDP Householder decode plus an SM120 tile selector (`BV=8`, 1 warp for batches up to 32 and MTP widths 1..4; `BV=32`, 1 warp at 192+ decode tokens), compact CUDA graph grids, an NVFP4 MTP draft lm_head copy, and online targets MXFP8 `lm_head` + MXFP4 `wqkv_gate` and routed expert `down_proj`/`up_proj`. Against the previous fork main (MXFP8 targets) on GPU2 at 32K: decode step ms first 8.53 -> 7.84 (-8.1%), short 8.48 -> 7.89 (-7.0%), 2K 8.59 -> 8.04 (-6.4%), 6K 8.65 -> 7.98 (-7.7%), conc16 17.34 -> 16.32 (-5.9%), mixed 14.26 -> 14.11; 25K prefill TTFT 1340 -> 1241 ms (-7.4%); startup ~41 s with 0.64 GiB graph memory. Quality gates: smoke 10/10, GSM8K 97-98/100, broader 14/14 (code, Japanese/bilingual, reasoning, tool calling, 25-row translation chrF-lite 40.68 against prior Chotto references). 262K serving was validated with a 240,021-token prompt (TTFT 15.82 s, smoke 10/10).
+
+### SM120 regression checks (2026-12-20)
+
+**`20ab0f7` → `65cd9d3`**, same [Nano serving flags](#serve-nano) and [benchmark client](benchmarks/benchmark_nemochonk.py). Two RTX PRO 6000 cards each ran both builds, in opposite orders, ten rounds per build on each card. The table shows medians over 20 rounds per build, excluding the first request. We used Nano revision `734979ee6f2e`, Python 3.13.18, PyTorch 2.14.0, Triton 3.8.0 and `humming-kernels` 0.1.20. Each request used a different cache salt, so even the concurrent prompts had **no prefix cache hits**. Compare within this table, not against the earlier workloads.
+
+| Prompt tokens × requests | TTFT (ms) | ITL (ms) | Decode ms/step | Draft acceptance | Accepted/step | Output tok/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| 26 × 1 | 26.6 → 24.0 | 4.58 → 4.47 | 7.989 → 7.934 | 25.3% → 26.3% | 0.759 → 0.789 | 210.2 → 216.0 |
+| 2,026 × 1 | 133.1 → 130.2 | 4.37 → 4.45 | 8.079 → 8.037 | 28.5% → 27.2% | 0.854 → 0.816 | 185.3 → 183.2 |
+| 6,026 × 1 | 280.3 → 277.1 | 4.48 → 4.22 | 8.146 → 8.105 | 27.1% → 31.1% | 0.814 → 0.932 | 150.4 → 157.2 |
+| 1,626 × 8 | 593.7 → 596.7 | 7.24 → 7.20 | 13.374 → 13.233 | 28.1% → 28.3% | 0.844 → 0.850 | 657.8 → 659.9 |
+| 1,626 × 16 | 1182.3 → 1190.7 | 9.14 → 9.17 | 17.680 → 17.533 | 28.5% → 28.2% | 0.854 → 0.845 | 860.1 → 858.9 |
+| 26 then 6,026 during decode | 169.1 → 167.4 | 6.55 → 6.49 | 11.692 → 11.657 | 26.2% → 26.9% | 0.787 → 0.806 | 249.7 → 249.9 |
+| 25,026 × 1, prefill only | 1204.3 → 1210.5 | — | — | — | — | — |
+
+Median decode steps were slightly faster, but output throughput varied with draft acceptance. The 2K case accepted fewer draft tokens and generated fewer tokens per second. Even the short-prompt gain was not consistent: an earlier 15-round comparison before the prefill warmup change measured 214.4 → 210.1 tok/s as acceptance fell from 26.3% to 24.7%. At 8 and 16 concurrent requests the throughput change in the table was under 0.4% either way. Requests generated 128 tokens except for the one-token prefill probe.
+
+- **Startup:** With primed caches both builds were ready in 42.0–42.4 s, with 2.26 GiB for graphs and 33.4 GiB available for KV. First-request TTFT was 54.0 → 30.3 ms on one card and 44.9 → 38.6 ms on the other. In a separate test with empty compiler caches, adding short-prefill warmup (`40cebb7` → `65cd9d3`) moved compilation of four BF16 split variants before readiness. First-request TTFT was **386.7 → 37.8 ms**, while launch-to-ready was 139.0 → 139.8 s (one launch each; JIT monitor in `warn` → `error` mode). Both cold and warm launches of the updated build passed `--jit-monitor-mode error`; `20ab0f7` failed on the first prompt.
+- **Quality:** Both builds passed 6/6 [smoke checks](#reproduce-the-serving-checks). On the same first 100 GSM8K test rows, the baseline scored 98 and 98; the updated build scored 99 and 98, and 97 in a separate strict-monitor run. In a separate comparison, changing only `wqkv_gate` gave 98 with MXFP4 vs 97 with MXFP8 and left 33.4 vs 32.59 GiB available for KV. This sample does not establish a quality difference.
+- **Correctness:** In an isolated 256-token decay test using a Nano layer-zero gate, state retention changed from 0.791802 to 0.816422, matching the reference. CUDA graph replay preserved the addresses of all packed weights and scales across a 512-expert reload. With `VLLM_BATCH_INVARIANT=1`, expert outputs matched a fresh load exactly. The 262,144-row target and draft heads also matched a fresh load after a weight change.
+- **Profiling:** A four-token verification step at batch one took **10.08 → 9.39 µs per GDP layer** under graph replay, including gate projection and convolution. We profiled 12 steady-state decode steps before the prefill warmup change. At batch one, routed expert matrix multiplies accounted for 19.9% of summed GPU kernel time vs 2.2% for the fused GDP recurrence. At batch eight the shares were 37.3% and 3.2%, respectively. These are not fractions of wall-clock time.
 
 ## How to run
 
@@ -106,13 +127,15 @@ For startup measurements, run `date +%s.%N > launch.time` immediately before lau
 
 ```bash
 .venv/bin/python benchmarks/benchmark_nemochonk.py \
-  --started-at "$(<launch.time)" --server-log server.log --repeats 5 \
+  --started-at "$(<launch.time)" --server-log server.log --repeats 10 \
   --gsm8k /path/to/gsm8k-test.jsonl --count 100 > run.jsonl
 ```
 
+To test cold compilation without clearing existing caches, set `c=$(mktemp -d)` in the server shell and export `VLLM_CACHE_ROOT="$c/vllm" TRITON_CACHE_DIR="$c/triton" TORCHINDUCTOR_CACHE_DIR="$c/inductor" CUDA_CACHE_PATH="$c/cuda"` before launching. Reuse those directories for the warm restart. Add `--jit-monitor-mode error` to the server command to fail if a monitored kernel compiles during inference.
+
 The client polls `/health`, then records launch-to-ready time, graph and KV memory, the first request and repeated short, 2K, 6K, concurrent (8/16), mixed decode/prefill and 25K prefill cases. Each request has a unique cache salt. Streaming timings include reasoning tokens; throughput includes prefill. `decode_ms_per_step` is summed server request decode time divided by per-request draft steps, **not** a GPU kernel timer. `acceptance` is accepted/proposed draft tokens; `accepted_per_step` excludes the target's own token. Compare medians by `case` on the same hardware, excluding `first`.
 
-`--quality` checks arithmetic, reasoning, Japanese, Python, a tool call and a strict JSON schema. `--gsm8k` includes these checks and scores the last number in the answer against the first `--count` rows of [OpenAI GSM8K](https://huggingface.co/datasets/openai/gsm8k) (`main`, test split, one `question`/`answer` object per line, batches of eight). Use `--repeats 0` for quality only. To isolate attention quantization, change only `self_attn\\.wqkv_gate$` from `mxfp4` to `mxfp8` and rerun on the same rows.
+`--quality` checks arithmetic, reasoning, Japanese, Python, a tool call and a strict JSON schema. `--gsm8k` includes these checks and scores the last number in the answer against the first `--count` rows of [OpenAI GSM8K](https://huggingface.co/datasets/openai/gsm8k/tree/740312add88f781978c0658806c59bc2815b9866/main) (`main`, test split in dataset order, one `question`/`answer` object per line, batches of eight). Use `--repeats 0` for quality only. To isolate attention quantization, change only `self_attn\\.wqkv_gate$` from `mxfp4` to `mxfp8` and rerun on the same rows.
 
 ## Optimal configuration
 
@@ -126,7 +149,7 @@ The client polls `/health`, then records launch-to-ready time, graph and KV memo
 ## Code customizations in this fork
 
 - **SM120 Humming MXFP4 routed experts:** added `MistralSm120HummingMxfp4MoEMethod` to run the checkpoint's MXFP4 routed experts through Humming W4A8 kernels on SM120, with indexed/grouped dispatch.
-- **SM120 sparse-MQA attention:** enabled compute capability 12 in `MistralSparseMQABackend.supports_compute_capability`.
+- **SM120 sparse-MQA attention:** with an FP8 cache and no decode context parallelism, startup precompiles the BF16 split kernels for short prefills. Decode capture warms only the FP8 path and the shared merge kernel.
 - **SM120 low-latency BF16 paths:** enabled the cuteDSL low-latency BF16 GEMM for SM120 MoE gates and GDN decay/beta projections (`GateLinear`, `MistralGDPAttention`).
 - **SM120 skinny GEMMs:** added tuned plans for GDN `wqkv_gate`, `o_proj`, `w_decay_beta`, sparse indexer `wk_weights_proj`, and latent MoE up/down shapes.
 - **GDP decode:** fused Triton Householder verification uses `log1p` for small decays and writes directly into the output for pure verification batches. For `V=64` on SM120 GPUs with at least 160 SMs, it uses one warp and `BV=8` below 192 decode tokens, `BV=32` otherwise. Generic FLA tiling is unchanged from upstream.
@@ -137,7 +160,7 @@ The client polls `/health`, then records launch-to-ready time, graph and KV memo
 
 ## Caveats
 
-- Final quality gates are smoke 10/10, GSM8K 97-98/100, and a broader regression matrix 14/14 (code, Japanese/bilingual, reasoning, tool calling, translation chrF-lite 40.68 over 25 rows against prior Chotto references, not human gold). They are not a full production human-quality evaluation.
+- The 2026-12-19 quality gates were smoke 10/10, GSM8K 97-98/100, and a broader regression matrix 14/14 (code, Japanese/bilingual, reasoning, tool calling, translation chrF-lite 40.68 over 25 rows against prior Chotto references, not human gold). They are not a full production human-quality evaluation.
 - The final 2026-12-19 runs had elevated host load; repeated/matched rows are the basis for retained wins. Earlier 2026-12-18 GPU0 numbers above were taken before the fused GDP decode, compact graphs, draft NVFP4 copy, and MXFP4 target switch.
 - Rejected with evidence: b12x linear backend (+4-5% step), CUTLASS/FlashInfer CUTLASS fallback (~2x slower), `o_proj` MXFP8 (flat/slower), grouped Humming MoE (+2% step), F16 accumulation (unsupported for block-scaled layers), and PR #21 (no reliable MTP decode gain).
 - 262K serving was exercised with a 240K-token prompt rather than the full 262K limit; single-GPU results only.
