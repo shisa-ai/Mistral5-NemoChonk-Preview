@@ -41,7 +41,7 @@ TTFT is prefill-only; the 1,624-token row comes from the long prompt in the deco
 | 16 | Output throughput | not measured | **1,644.2 tok/s** | — |
 | 16 | TTFT p50 / max | not measured | **206.9 / 207.9 ms** | — |
 
-### FLA decode microbenchmark
+### Historical FLA decode microbenchmark
 
 The GDP decode kernel runs 24 heads with `K=128`, `V=64`, and an FP32 recurrent state. On SM120, changing the value tile from `BV=32` to `BV=8` spreads the same state work over 4× more blocks: **24.57 µs → 12.29 µs per layer** for the 4-token speculative window (12 Householder steps) under CUDA graph replay.
 
@@ -51,7 +51,26 @@ The fork now carries PR #15's fused Triton GDP Householder decode plus an SM120 
 
 ## How to run
 
-Follow the upstream [Install](#install) section, then launch this fork with the tuned configuration:
+### Install this fork on SM120
+
+Use Linux, a CUDA 13.x toolkit (`nvcc` on `PATH`), a compatible NVIDIA driver, Git and `uv`. The upstream instructions below target a different repository and different Blackwell GPUs. For a source build on the RTX PRO 6000:
+
+```bash
+git clone https://github.com/shisa-ai/Mistral5-NemoChonk-Preview.git
+cd Mistral5-NemoChonk-Preview
+uv venv --python 3.13.18
+source .venv/bin/activate
+uv pip install -r requirements/build/cuda.txt
+export TORCH_CUDA_ARCH_LIST="12.0"
+uv pip install -e . --no-build-isolation
+.venv/bin/python -c 'import torch, vllm; print(vllm.__file__, torch.cuda.get_device_capability())'
+```
+
+Expect this checkout's `vllm/__init__.py` and `(12, 0)`. Select the intended GPU with `CUDA_VISIBLE_DEVICES` on multi-GPU machines. Reduce `MAX_JOBS` if the build runs out of host memory.
+
+### Serve Nano
+
+Launch the server from the activated environment:
 
 ```bash
 vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
@@ -75,6 +94,26 @@ curl http://127.0.0.1:8010/v1/chat/completions \
   -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 17 * 23?"}],"max_tokens":32}'
 ```
 
+### Reproduce the serving checks
+
+Use an idle `nemochonk` server with metrics enabled. From the repository root in a second terminal:
+
+```bash
+.venv/bin/python benchmarks/benchmark_nemochonk.py --repeats 5 --quality > run.jsonl
+```
+
+For startup measurements, run `date +%s.%N > launch.time` immediately before launching the server, redirect the server's output with `> server.log 2>&1`, and start the client while the server loads. Do not send the smoke request first. Run twice to distinguish initial launch from a restart with populated caches:
+
+```bash
+.venv/bin/python benchmarks/benchmark_nemochonk.py \
+  --started-at "$(<launch.time)" --server-log server.log --repeats 5 \
+  --gsm8k /path/to/gsm8k-test.jsonl --count 100 > run.jsonl
+```
+
+The client polls `/health`, then records launch-to-ready time, graph and KV memory, the first request and repeated short, 2K, 6K, concurrent (8/16), mixed decode/prefill and 25K prefill cases. Each request has a unique cache salt. Streaming timings include reasoning tokens; throughput includes prefill. `decode_ms_per_step` is summed server request decode time divided by per-request draft steps, **not** a GPU kernel timer. `acceptance` is accepted/proposed draft tokens; `accepted_per_step` excludes the target's own token. Compare medians by `case` on the same hardware, excluding `first`.
+
+`--quality` checks arithmetic, reasoning, Japanese, Python, a tool call and a strict JSON schema. `--gsm8k` includes these checks and scores the last number in the answer against the first `--count` rows of [OpenAI GSM8K](https://huggingface.co/datasets/openai/gsm8k) (`main`, test split, one `question`/`answer` object per line, batches of eight). Use `--repeats 0` for quality only. To isolate attention quantization, change only `self_attn\\.wqkv_gate$` from `mxfp4` to `mxfp8` and rerun on the same rows.
+
 ## Optimal configuration
 
 - **Hardware:** single RTX PRO 6000 Blackwell 96 GiB (SM120), `TP=1`.
@@ -90,10 +129,10 @@ curl http://127.0.0.1:8010/v1/chat/completions \
 - **SM120 sparse-MQA attention:** enabled compute capability 12 in `MistralSparseMQABackend.supports_compute_capability`.
 - **SM120 low-latency BF16 paths:** enabled the cuteDSL low-latency BF16 GEMM for SM120 MoE gates and GDN decay/beta projections (`GateLinear`, `MistralGDPAttention`).
 - **SM120 skinny GEMMs:** added tuned plans for GDN `wqkv_gate`, `o_proj`, `w_decay_beta`, sparse indexer `wk_weights_proj`, and latent MoE up/down shapes.
-- **GDP decode:** PR #15 fused Triton Householder decode replaces the expanded FLA path; SM120 selector uses `BV=8`/1 warp for batches up to 32 and MTP widths 1..4, and `BV=32`/1 warp at 192+ decode tokens.
-- **Quantized head path:** added online MXFP8 `supports_lm_head = True`, cast quantized `lm_head` logits to the requested FP32 `head_dtype`, and stashed the bf16 source for the NVFP4 draft lm_head copy.
-- **Sparse-MQA draft metadata:** refreshes draft decode metadata in place instead of reallocating.
-- **Streaming parser cache / startup warmup:** cached the expensive drop-terminal lexer shape per tokenizer/config in `StreamingParserEngine`; warmed the Mistral grammar factory and structured-output backends during startup (first-request TTFT 1864.7 -> 47.6 ms on GPU1).
+- **GDP decode:** fused Triton Householder verification uses `log1p` for small decays and writes directly into the output for pure verification batches. For `V=64` on SM120 GPUs with at least 160 SMs, it uses one warp and `BV=8` below 192 decode tokens, `BV=32` otherwise. Generic FLA tiling is unchanged from upstream.
+- **Quantized heads:** FP32 `head_dtype` widens the quantized projection's **output**; it does not perform an FP32 projection. The NVFP4 draft copy is derived from the BF16 source, not the packed target. Supply fresh BF16 weights to change the shared head; draft-only updates can omit an unchanged head.
+- **Sparse-MQA draft metadata:** graph replay reads the final query boundary on device and maps padding to request zero.
+- **Streaming parser cache / startup warmup:** `StreamingParserEngine` caches the drop-terminal lexer shape. Mistral warms its grammar tokenizer after worker creation; unconstrained text without tools skips grammar generation.
 - **Local checkpoint scan:** made local-directory safetensors header scanning use a sorted glob instead of `list_safetensors`.
 
 ## Caveats
