@@ -33,6 +33,7 @@ def _load_gdp_decode_module():
 
     import triton
     import triton.language as tl
+    import triton.language.extra.libdevice as tldevice
 
     repo_root = Path(__file__).resolve().parents[3]
     module_path = (
@@ -50,8 +51,7 @@ def _load_gdp_decode_module():
             injected["vllm"] = None
             sys.modules["vllm"] = types.ModuleType("vllm")
         triton_utils = types.ModuleType("vllm.triton_utils")
-        triton_utils.tl = tl  # type: ignore[attr-defined]
-        triton_utils.triton = triton  # type: ignore[attr-defined]
+        triton_utils.__dict__.update(tl=tl, triton=triton, tldevice=tldevice)
         injected["vllm.triton_utils"] = None
         sys.modules["vllm.triton_utils"] = triton_utils
 
@@ -255,6 +255,38 @@ def test_fused_gate_parity_and_pad_slot_sentinel(
         st_err = (ssm_state[slot].double() - ref_state[slot]).abs().max().item()
         assert out_err < tol_out, f"seq {seq_idx} out max_abs={out_err}"
         assert st_err < tol_st, f"seq {seq_idx} state max_abs={st_err}"
+
+
+def test_fused_decay_preserves_small_negative_gate() -> None:
+    # Nano layer 0: isolate decay by making every Householder update zero.
+    with torch.device("cuda"):
+        q = torch.ones(4, 1, 128, dtype=torch.bfloat16)
+        k = torch.zeros(4, 1, 3, 128, dtype=q.dtype)
+        v = torch.zeros(4, 1, 3, 64, dtype=q.dtype)
+        state = torch.ones(5, 1, 64, 128)
+        slots = torch.arange(1, 5, dtype=torch.int32).view(1, 4)
+        decay = torch.full((4, 1), -20.25, dtype=q.dtype)
+        a_log = torch.tensor([7.84375])
+        bias = torch.tensor([3.515625])
+        out = torch.empty(5, 1, 64, dtype=q.dtype)
+        out[-1].fill_(-1)
+        fused_recurrent_gdp_decode(
+            q,
+            k,
+            v,
+            state,
+            slots,
+            decay=decay,
+            beta_logits=torch.zeros(4, 1, 3, dtype=q.dtype),
+            a_log=a_log,
+            dt_bias=bias,
+            out=out[:4],
+        )
+    expected = (-4 * a_log.exp() * F.softplus(decay[0].float() + bias)).exp()
+    torch.testing.assert_close(
+        state[-1], expected.expand_as(state[-1]), rtol=1e-6, atol=0
+    )
+    assert torch.equal(out[-1], torch.full_like(out[-1], -1))
 
 
 def test_mtp_speculative_rollback() -> None:
@@ -545,11 +577,11 @@ def test_high_sm_bv8_tile_selection_and_parity(
     select = gdp_decode_mod._select_gdp_decode_config
     # Wide SM120 GPUs (e.g. 188 SMs) use BV=8 across batch sizes up to 32;
     # 192+ total decode tokens switch to BV=32 with one warp.
-    assert select(64, 1, 24, sm_count=188) == (8, 1, 2)
-    assert select(64, 2, 24, sm_count=188) == (8, 1, 2)
-    assert select(64, 32, 24, sm_count=188) == (8, 1, 2)
-    assert select(64, 64, 24, sm_count=188, num_tokens=192) == (32, 1, 2)
-    assert select(64, 64, 24, sm_count=188, num_tokens=128) == (8, 1, 2)
+    for batch in (1, 2, 32):
+        assert select(64, batch, 24, sm_count=188, is_sm120=True) == (8, 1, 2)
+    assert select(64, 64, 24, 188, 192, is_sm120=True) == (32, 1, 2)
+    assert select(64, 64, 24, 188, 128, is_sm120=True) == (8, 1, 2)
+    assert select(64, 64, 24, 188, 128, is_sm120=False) == (32, 2, 2)
     # Narrower GPUs (24 or 58 SMs) stay on BV=16 at BS=1.
     assert select(64, 1, 24, sm_count=24) == (16, 1, 2)
     assert select(64, 1, 24, sm_count=58) == (16, 1, 2)
@@ -578,7 +610,7 @@ def test_high_sm_bv8_tile_selection_and_parity(
     num_accepted = torch.tensor([1], dtype=torch.int32, device="cuda")
 
     st_bv8 = state_init.clone()
-    monkeypatch.setattr(gdp_decode_mod, "_device_sm_count", lambda _idx: 188)
+    monkeypatch.setattr(gdp_decode_mod, "_device_info", lambda _idx: (188, True))
     out_bv8 = fused_recurrent_gdp_decode(
         q=q,
         k=k,
@@ -595,7 +627,7 @@ def test_high_sm_bv8_tile_selection_and_parity(
     )
 
     st_bv16 = state_init.clone()
-    monkeypatch.setattr(gdp_decode_mod, "_device_sm_count", lambda _idx: 24)
+    monkeypatch.setattr(gdp_decode_mod, "_device_info", lambda _idx: (24, False))
     out_bv16 = fused_recurrent_gdp_decode(
         q=q,
         k=k,

@@ -9,15 +9,13 @@ import math
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 
 @functools.lru_cache(maxsize=8)
-def _device_sm_count(device_index: int) -> int:
-    """Cache SM count per CUDA device to avoid property lookups in hot paths."""
-    if not torch.cuda.is_available():
-        return 0
-    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+def _device_info(device_index: int) -> tuple[int, bool]:
+    props = torch.cuda.get_device_properties(device_index)
+    return props.multi_processor_count, (props.major, props.minor) == (12, 0)
 
 
 def _select_gdp_decode_config(
@@ -26,6 +24,7 @@ def _select_gdp_decode_config(
     hv: int,
     sm_count: int = 0,
     num_tokens: int = 1,
+    is_sm120: bool = False,
 ) -> tuple[int, int, int]:
     """Select (BV, num_warps, num_stages) without runtime autotune state copies."""
     if v_dim < 16:
@@ -33,7 +32,7 @@ def _select_gdp_decode_config(
     # Measured on SM120 (RTX PRO 6000 Blackwell, 188 SMs): BV=8, 1 warp is
     # fastest across batch sizes 1..32 and MTP widths 1..4; BV=32, 1 warp wins
     # once a batch reaches 192 total decode tokens (e.g. 64 requests x width 3+).
-    if sm_count >= 160 and v_dim >= 64 and v_dim % 8 == 0:
+    if is_sm120 and sm_count >= 160 and v_dim == 64:
         if num_tokens >= 192:
             return 32, 1, 2
         return 8, 1, 2
@@ -164,7 +163,7 @@ def fused_recurrent_gdp_decode_kernel(
                 tl.float32
             )
             x = raw_dec + dt_b
-            softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+            softplus = tl.where(x <= 20.0, tldevice.log1p(tl.exp(x)), x)
             log_decay = -a_exp * softplus
             if HAS_DECAY_LOWER_BOUND:
                 log_decay = tl.maximum(log_decay, decay_lower_bound)
@@ -303,9 +302,9 @@ def fused_recurrent_gdp_decode(
     has_lb = fuse_gates and (decay_lower_bound is not None)
     lb_val = float(decay_lower_bound) if has_lb else 0.0
 
-    sm_count = _device_sm_count(q.device.index or 0) if q.is_cuda else 0
+    sm_count, is_sm120 = _device_info(q.device.index or 0) if q.is_cuda else (0, False)
     bv, num_warps, num_stages = _select_gdp_decode_config(
-        v_dim, num_seqs, hv, sm_count, total_tokens
+        v_dim, num_seqs, hv, sm_count, total_tokens, is_sm120
     )
     grid = (triton.cdiv(v_dim, bv), num_seqs * hv)
     fused_recurrent_gdp_decode_kernel[grid](

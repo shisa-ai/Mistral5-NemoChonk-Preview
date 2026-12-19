@@ -1255,13 +1255,28 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                     else slice(metadata.num_spec_decode_tokens)
                 )
                 assert spec_rows is not None, "A mixed batch needs its token indices"
-                core_output[spec_rows] = self._forward_spec(
-                    metadata, mixed_qkv[spec_rows], decay[spec_rows], beta[spec_rows]
+                # A slice aliases the destination; indexed mixed rows need a scatter.
+                spec_output = (
+                    core_output.new_empty(
+                        metadata.num_spec_decode_tokens, *core_output.shape[1:]
+                    )
+                    if has_non_spec
+                    else core_output[spec_rows]
+                )
+                self._forward_spec(
+                    metadata,
+                    mixed_qkv[spec_rows],
+                    decay[spec_rows],
+                    beta[spec_rows],
+                    spec_output,
                 )
                 if has_non_spec:
+                    core_output[spec_rows] = spec_output
                     rows = metadata.non_spec_token_indx
                     assert rows is not None, "A mixed batch needs its token indices"
-                    non_spec_output = core_output.new_empty(core_output[rows].shape)
+                    non_spec_output = core_output.new_empty(
+                        rows.numel(), *core_output.shape[1:]
+                    )
                     self._forward_non_spec(
                         metadata,
                         mixed_qkv[rows],
@@ -1292,10 +1307,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         mixed_qkv: torch.Tensor,
         decay: torch.Tensor,
         beta: torch.Tensor,
-    ) -> torch.Tensor:
+        output: torch.Tensor,
+    ) -> None:
         """Verify the speculative windows: each starts from the state after the
         previous step's last accepted token and stores its state after every
-        token in that token's slot. Returns their outputs."""
+        token in that token's slot. Write results into `output`."""
         state_indices = metadata.spec_state_indices_tensor
         query_start_loc = metadata.spec_query_start_loc
         num_accepted_tokens = metadata.num_accepted_tokens
@@ -1323,9 +1339,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             max_query_len=state_indices.shape[1],
             validate_data=False,
         )
-        output = mixed_qkv.new_empty(
-            mixed_qkv.shape[0], self.local_v_heads, self.head_v_dim
-        )
         self._decode(
             mixed_qkv,
             decay,
@@ -1335,7 +1348,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             num_accepted_tokens,
             output,
         )
-        return output
 
     def _decode(
         self,
@@ -1351,7 +1363,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     ) -> None:
         """The delta rule over convolved windows of tokens, in Cake when it runs
         their width and every window is full. Ragged windows, where a proposer
-        drafted fewer tokens, take FLA, which reads them from `query_start_loc`.
+        drafted fewer tokens, take Triton, which reads `query_start_loc`.
         Updates their slots and writes their outputs in place. `beta_logits` are
         [tokens, heads, householder]. `kv_out` holds `gdn_decode_prep`'s
         update-major k and v instead of `mixed_qkv`; `window_slots` are the

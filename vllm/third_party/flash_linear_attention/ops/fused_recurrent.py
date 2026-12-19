@@ -194,16 +194,6 @@ def fused_recurrent_gated_delta_rule_fwd(
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
-    # SM120 has 188 SMs; BV=8 spreads the 24-head V=64 decode state work
-    # over 4x more blocks than the default BV=32 tile.
-    if (
-        BV == 32
-        and V == 64
-        and K == 128
-        and current_platform.is_cuda()
-        and current_platform.is_device_capability_family(120)
-    ):
-        BV = 8
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3
