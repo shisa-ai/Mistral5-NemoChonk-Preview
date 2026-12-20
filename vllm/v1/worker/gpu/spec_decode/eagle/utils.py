@@ -8,7 +8,8 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.quantization.online.lm_head import (
-    quantized_lm_head_copy,
+    draft_lm_head_copy,
+    read_draft_vocab_file,
 )
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -46,9 +47,11 @@ def share_target_lm_head(
     target_lm_head: nn.Module | None,
     quantization: Literal["fp8", "nvfp4"] | None,
     can_share: bool = True,
+    vocab_file: str | None = None,
 ) -> nn.Module | None:
-    """Install the target lm_head, or its quantized copy, on a drafter that
-    shares it. Returns the installed head, or None if the drafter keeps its own.
+    """Install the target lm_head, or its quantized/subset copy, on a drafter
+    that shares it. Returns the installed head, or None if the drafter keeps
+    its own.
     """
     if quantization is not None and getattr(
         draft_model, "quantizes_own_lm_head", False
@@ -61,15 +64,20 @@ def share_target_lm_head(
         and target_lm_head is not None
         and _should_share(draft_model, "has_own_lm_head", draft_lm_head, target_lm_head)
     ):
-        if quantization is not None:
+        if quantization is not None or vocab_file is not None:
             raise ValueError(
-                "draft_lm_head_quantization needs a drafter that shares the "
-                "target lm_head."
+                "draft_lm_head_quantization and draft_vocab_file need a drafter "
+                "that shares the target lm_head."
             )
         return None
+    vocab_ids = (
+        read_draft_vocab_file(vocab_file, target_lm_head.org_vocab_size)
+        if vocab_file is not None
+        else None
+    )
     head = target_lm_head
-    if quantization is not None:
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+    if quantization is not None or vocab_ids is not None:
+        head = draft_lm_head_copy(target_lm_head, quantization, vocab_ids)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
@@ -143,6 +151,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
         eagle_model,
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
+        vocab_file=speculative_config.draft_vocab_file,
     )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not
@@ -155,6 +164,18 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                 if sh is not None and hasattr(sh, "head"):
                     del sh.head
                     sh.head = draft_head
+        vocab_ids = getattr(draft_head, "draft_vocab_ids", None)
+        if vocab_ids is not None:
+            device = next(draft_head.parameters()).device
+            eagle_model.register_buffer(
+                "draft_token_map",
+                torch.tensor(vocab_ids, dtype=torch.int64, device=device),
+                persistent=False,
+            )
+            logits_processor = getattr(eagle_model, "logits_processor", None)
+            if logits_processor is not None:
+                logits_processor.vocab_size = draft_head.org_vocab_size
+                logits_processor.org_vocab_size = draft_head.org_vocab_size
 
     # MTP shares topk_indices_buffer with the target model. We update
     # every module in the draft that holds a buffer reference so that

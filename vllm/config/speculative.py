@@ -131,6 +131,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
     "draft_lm_head_quantization",
+    "draft_vocab_file",
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
@@ -541,6 +542,13 @@ class SpeculativeConfig:
     activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
+    draft_vocab_file: str | None = None
+    """Path to a whitespace-separated list of token ids the drafter's shared
+    lm_head scores as its main subset, e.g. a per-model draft vocabulary.
+    With an NVFP4 draft head, a small per-request set of prompt and recently
+    sampled tokens outside the subset is scored too. Target verification and
+    the output distribution are unchanged. Requires greedy draft selection and
+    tensor parallelism 1."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
@@ -1501,6 +1509,13 @@ class SpeculativeConfig:
         return None
 
     def __post_init__(self):
+        if (
+            self.draft_vocab_file is not None
+            and self.draft_sample_method != "greedy"
+        ):
+            raise ValueError(
+                "draft_vocab_file requires draft_sample_method='greedy'."
+            )
         if self.draft_temperature_scale == 0.0:
             if self.draft_sample_method == "probabilistic":
                 logger.info(

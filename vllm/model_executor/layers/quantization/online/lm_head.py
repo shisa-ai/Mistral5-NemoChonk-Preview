@@ -27,8 +27,12 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
 )
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
     Nvfp4WeightOnlyOnlineLinearMethod,
+    _quantize_nvfp4,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    weight_amax,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
@@ -275,11 +279,92 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
-def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:
-    source_weight = _LM_HEAD_BF16_SOURCES.get(lm_head)
-    if isinstance(
+def read_draft_vocab_file(path: str, vocab_size: int) -> list[int]:
+    """Read a whitespace-separated list of token ids from `path`."""
+    ids: list[int] = []
+    seen: set[int] = set()
+    with open(path) as f:
+        for line in f:
+            for token in line.split("#", 1)[0].split():
+                try:
+                    token_id = int(token)
+                except ValueError as e:
+                    raise ValueError(
+                        f"draft_vocab_file {path}: non-integer token {token!r}"
+                    ) from e
+                if not 0 <= token_id < vocab_size:
+                    raise ValueError(
+                        f"draft_vocab_file {path}: token id {token_id} outside "
+                        f"vocabulary size {vocab_size}"
+                    )
+                if token_id in seen:
+                    raise ValueError(
+                        f"draft_vocab_file {path}: duplicate token id {token_id}"
+                    )
+                seen.add(token_id)
+                ids.append(token_id)
+    if not ids:
+        raise ValueError(f"draft_vocab_file {path}: no token ids")
+    return ids
+
+
+def compute_draft_dynamic_logits(
+    head: ParallelLMHead,
+    hidden_states: torch.Tensor,
+    token_ids: torch.Tensor,
+    logits_processor: Module | None = None,
+) -> torch.Tensor:
+    """Score a small per-request token set from the packed full head copy.
+
+    `head` must come from `draft_lm_head_copy` with a vocabulary subset and
+    NVFP4 quantization, which keeps `draft_dynamic_packed/scales/lut` buffers.
+    """
+    packed = head.draft_dynamic_packed
+    scales = head.draft_dynamic_scales
+    lut = head.draft_dynamic_lut
+    global_scale = head.draft_dynamic_global_scale
+    num_reqs, num_dynamic = token_ids.shape
+    if num_reqs == 0:
+        return hidden_states.new_empty((0, num_dynamic))
+    flat = token_ids.reshape(-1)
+    p = packed.index_select(0, flat).view(num_reqs, num_dynamic, -1)
+    s = scales.index_select(0, flat).view(num_reqs, num_dynamic, -1)
+    low = p & 0x0F
+    high = (p >> 4) & 0x0F
+    codes = (
+        torch.stack((low, high), dim=-1)
+        .reshape(num_reqs, num_dynamic, -1)
+        .to(torch.long)
+    )
+    weights = lut[codes]
+    scale = s.to(weights.dtype) * global_scale.to(weights.dtype)
+    weights = weights * scale.repeat_interleave(16, dim=-1)
+    logits = torch.matmul(
+        hidden_states.to(weights.dtype).unsqueeze(1), weights.transpose(1, 2)
+    ).squeeze(1)
+    out_dtype = getattr(logits_processor, "head_dtype", None) or hidden_states.dtype
+    logits = logits.to(out_dtype)
+    if logits_processor is not None:
+        if logits_processor.soft_cap is not None:
+            logits = (
+                torch.tanh(logits / logits_processor.soft_cap)
+                * logits_processor.soft_cap
+            )
+        if logits_processor.scale != 1.0:
+            logits = logits * logits_processor.scale
+    return logits
+
+
+def _draft_lm_head_copy(
+    lm_head: ParallelLMHead,
+    quantization: str | None,
+    vocab_ids: list[int] | None = None,
+) -> ParallelLMHead:
+    unquantized = isinstance(
         lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
-    ):
+    )
+    source_weight = _LM_HEAD_BF16_SOURCES.get(lm_head)
+    if unquantized:
         source_weight = lm_head.weight
     if (
         source_weight is None
@@ -290,24 +375,88 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
             "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
             "without bias, or a stored bf16 source for a quantized target lm_head."
         )
+    if quantization is None and not unquantized:
+        raise ValueError(
+            "draft_vocab_file with a quantized target lm_head requires "
+            "draft_lm_head_quantization."
+        )
+    org_vocab_size = lm_head.org_vocab_size
+    num_embeddings = lm_head.num_embeddings
+    disable_tp = lm_head.disable_tp
+    nvfp4_amax = None
+    dynamic_nvfp4 = None
+    if vocab_ids is not None:
+        if lm_head.tp_size != 1:
+            raise ValueError(
+                "draft_vocab_file requires target lm_head tensor parallelism 1."
+            )
+        if max(vocab_ids) >= source_weight.shape[0]:
+            raise ValueError(
+                "draft_vocab_file contains a token id beyond the target lm_head."
+            )
+        if quantization == "nvfp4":
+            # Keep the target head's global scale so subset rows quantize the
+            # same way they do in the full copy. Also keep the packed full
+            # head row-major so the drafter can score a small per-request set
+            # of dynamic tokens (prompt and recently sampled tokens) without
+            # materializing all logits.
+            nvfp4_amax = weight_amax(source_weight)
+            dynamic_nvfp4 = _quantize_nvfp4(source_weight, nvfp4_amax)
+        ids = torch.tensor(vocab_ids, dtype=torch.long, device=source_weight.device)
+        source_weight = source_weight.index_select(0, ids)
+        org_vocab_size = num_embeddings = len(vocab_ids)
+        disable_tp = True
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = source_weight.dtype
     with set_default_torch_dtype(dtype):
+        quant_method = (
+            _LM_HEAD_METHODS[quantization]() if quantization is not None else None
+        )
         head = ParallelLMHead(
-            lm_head.num_embeddings,
+            num_embeddings,
             lm_head.embedding_dim,
             params_dtype=dtype,
-            org_num_embeddings=lm_head.org_vocab_size,
+            org_num_embeddings=org_vocab_size,
             padding_size=lm_head.padding_size,
             prefix=lm_head.prefix,
-            disable_tp=lm_head.disable_tp,
-            quant_method=_LM_HEAD_METHODS[quantization](),
+            disable_tp=disable_tp,
+            quant_method=quant_method,
+        )
+    padded = head.num_embeddings_padded
+    if source_weight.shape[0] < padded:
+        source_weight = torch.cat(
+            (
+                source_weight,
+                source_weight[-1:].expand(padded - source_weight.shape[0], -1),
+            )
         )
     # Never loaded: a new param sharing the source storage, never a copy of it.
-    head.weight = torch.nn.Parameter(source_weight.data, requires_grad=False)
+    head.weight = torch.nn.Parameter(
+        source_weight.detach().contiguous(), requires_grad=False
+    )
+    if nvfp4_amax is not None:
+        head._weight_amax_override = nvfp4_amax
     head.quant_method.process_weights_after_loading(head)
     _LM_HEAD_BF16_SOURCES.pop(lm_head, None)
+    if vocab_ids is not None:
+        head.draft_vocab_ids = list(vocab_ids)
+    if dynamic_nvfp4 is not None:
+        packed, scales, global_scale = dynamic_nvfp4
+        head.register_buffer("draft_dynamic_packed", packed, persistent=False)
+        head.register_buffer("draft_dynamic_scales", scales, persistent=False)
+        head.register_buffer(
+            "draft_dynamic_global_scale", global_scale, persistent=False
+        )
+        lut = torch.tensor(
+            [
+                0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+            ],
+            dtype=dtype,
+            device=packed.device,
+        )
+        head.register_buffer("draft_dynamic_lut", lut, persistent=False)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
     for param in head.parameters(recurse=False):
@@ -344,12 +493,49 @@ def _packed_version(head: ParallelLMHead) -> _SourceVersion | None:
 
 # Weak keys, and no module attribute, so the copy never owns the source as a submodule.
 _SOURCES: WeakKeyDictionary[
-    Module, tuple[ParallelLMHead, str, _SourceVersion | None]
+    Module,
+    tuple[ParallelLMHead, str | None, _SourceVersion | None, list[int] | None],
 ] = WeakKeyDictionary()
 
 
+def draft_lm_head_copy(
+    lm_head: ParallelLMHead,
+    quantization: Literal["fp8", "nvfp4"] | None,
+    vocab_ids: list[int] | None = None,
+) -> ParallelLMHead:
+    """A ParallelLMHead holding a copy of `lm_head` for a drafter.
+
+    With `quantization`, the copy is quantized like `quantized_lm_head_copy`.
+    With `vocab_ids`, the copy holds only those vocabulary rows and its logits
+    use subset indices, which the drafter maps back to target token ids.
+    `lm_head` is left unchanged. The copy is derived state:
+    `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
+    """
+    head = _draft_lm_head_copy(lm_head, quantization, vocab_ids)
+    # Keep it out of layerwise reload, which would re-run
+    # process_weights_after_loading on the already-quantized weight.
+    get_layerwise_info(head).reset()
+    _SOURCES[head] = (lm_head, quantization, _packed_version(lm_head), vocab_ids)
+    if quantization is not None:
+        logger.info(
+            "Quantized a %s copy of the lm_head (%d x %d per rank).",
+            quantization,
+            head.output_size_per_partition,
+            head.input_size_per_partition,
+        )
+    else:
+        logger.info(
+            "Created a draft lm_head subset (%d x %d per rank).",
+            head.output_size_per_partition,
+            head.input_size_per_partition,
+        )
+    return head
+
+
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4"]
+    lm_head: ParallelLMHead,
+    quantization: Literal["fp8", "nvfp4"],
+    vocab_ids: list[int] | None = None,
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
@@ -359,18 +545,7 @@ def quantized_lm_head_copy(
     unchanged and no bf16 copy of its weight is made. The copy is derived state:
     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
     """
-    head = _quantize_copy(lm_head, quantization)
-    # Keep it out of layerwise reload, which would re-run
-    # process_weights_after_loading on the already-quantized weight.
-    get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization, _packed_version(lm_head))
-    logger.info(
-        "Quantized a %s copy of the lm_head (%d x %d per rank).",
-        quantization,
-        head.output_size_per_partition,
-        head.input_size_per_partition,
-    )
-    return head
+    return draft_lm_head_copy(lm_head, quantization, vocab_ids)
 
 
 @torch.no_grad()
@@ -382,7 +557,7 @@ def refresh_quantized_lm_heads(model: Module) -> None:
     for module in model.modules():
         if module not in _SOURCES:
             continue
-        source, quantization, previous = _SOURCES[module]
+        source, quantization, previous, vocab_ids = _SOURCES[module]
         version = _packed_version(source)
         # Layerwise updates stash fresh BF16 even when the kernel storage and
         # version are unchanged. A draft-only update can omit the head entirely.
@@ -392,12 +567,12 @@ def refresh_quantized_lm_heads(model: Module) -> None:
             and version == previous
         ):
             continue
-        fresh = _quantize_copy(source, quantization)
+        fresh = _draft_lm_head_copy(source, quantization, vocab_ids)
         for name, tensor in chain(
             fresh.named_parameters(recurse=False), fresh.named_buffers(recurse=False)
         ):
             getattr(module, name).copy_(tensor)
-        _SOURCES[module] = (source, quantization, version)
+        _SOURCES[module] = (source, quantization, version, vocab_ids)
 
 
 # (parent, attribute, copy) for each copy swapped out by share_source_lm_heads.

@@ -18,6 +18,9 @@ from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    compute_draft_dynamic_logits,
+)
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -138,6 +141,16 @@ class BaseSpeculator(ABC):
         `req_index`, e.g. to reset per-slot state. No-op by default."""
         return
 
+    def on_propose_begin(
+        self,
+        input_batch: InputBatch,
+        last_sampled: torch.Tensor,
+        dummy_run: bool = False,
+    ) -> None:
+        """Per-step work after verification and before draft prefill. No-op by
+        default."""
+        return
+
     def on_requests_finished(self, finished_req_ids: set[str]) -> None:
         """Requests finished (not preempted), before their request-state slots
         are freed so their token history is still readable. No-op by default."""
@@ -166,6 +179,9 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    DYNAMIC_PROMPT_TOKENS = 64
+    DYNAMIC_RECENT_TOKENS = 64
+    MAX_DYNAMIC_BATCH = 8
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -259,6 +275,11 @@ class DraftModelSpeculator(BaseSpeculator):
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
         self.draft_logits: DraftLogitsCache | None = None
+        self.draft_token_map: torch.Tensor | None = None
+        self.dynamic_vocab_enabled = False
+        self.dynamic_prompt_ids: torch.Tensor | None = None
+        self.dynamic_recent_ids: torch.Tensor | None = None
+        self.static_vocab_set: frozenset[int] | None = None
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
         )
@@ -306,6 +327,10 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        self.draft_token_map = getattr(self.model, "draft_token_map", None)
+        if self.draft_token_map is not None and self.draft_watermarker is not None:
+            raise ValueError("draft_vocab_file is not compatible with watermarking.")
+        self._init_dynamic_vocab()
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
@@ -601,6 +626,93 @@ class DraftModelSpeculator(BaseSpeculator):
             "(communication: O(2*tp_size) vs O(vocab_size))."
         )
 
+    def _init_dynamic_vocab(self) -> None:
+        """Keep a small per-request token set outside the static draft vocab.
+
+        `draft_lm_head_copy` stores a packed row-major copy of the full target
+        head when the draft vocabulary is restricted. Scoring a few prompt and
+        recently sampled tokens from it preserves draft acceptance without
+        paying for a full-vocabulary draft head.
+        """
+        head = getattr(self.model, "lm_head", None)
+        vocab_ids = (
+            getattr(head, "draft_vocab_ids", None) if head is not None else None
+        )
+        if vocab_ids is None or not hasattr(head, "draft_dynamic_packed"):
+            return
+        if (
+            self.use_draft_logits
+            or self.use_local_argmax_reduction
+            or self.enable_adaptive_verification
+            or self.draft_watermarker is not None
+        ):
+            raise ValueError(
+                "draft_vocab_file with dynamic draft tokens requires greedy "
+                "draft selection without local argmax reduction, adaptive "
+                "verification, or watermarking."
+            )
+        self.dynamic_vocab_enabled = True
+        self.static_vocab_set = frozenset(vocab_ids)
+        device = next(head.parameters()).device
+        self.dynamic_prompt_ids = torch.zeros(
+            (self.max_num_reqs, self.DYNAMIC_PROMPT_TOKENS),
+            dtype=torch.int64,
+            device=device,
+        )
+        self.dynamic_recent_ids = torch.zeros(
+            (self.max_num_reqs, self.DYNAMIC_RECENT_TOKENS),
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if not self.dynamic_vocab_enabled:
+            return
+        tokens = new_req_data.prefill_token_ids or new_req_data.prompt_token_ids or []
+        # Keep long prompts bounded; copyable identifiers usually appear near
+        # the end of the prompt.
+        tail = tokens[-4096:]
+        ids: list[int] = []
+        seen: set[int] = set()
+        static = self.static_vocab_set
+        assert static is not None
+        for token in reversed(tail):
+            if token not in static and token not in seen:
+                ids.append(token)
+                seen.add(token)
+                if len(ids) >= self.DYNAMIC_PROMPT_TOKENS:
+                    break
+        ids.reverse()
+        assert self.dynamic_prompt_ids is not None
+        row = self.dynamic_prompt_ids[req_index]
+        row.zero_()
+        if ids:
+            row[: len(ids)].copy_(
+                torch.tensor(ids, dtype=torch.int64, device=row.device)
+            )
+        assert self.dynamic_recent_ids is not None
+        self.dynamic_recent_ids[req_index].zero_()
+
+    def on_propose_begin(
+        self,
+        input_batch: InputBatch,
+        last_sampled: torch.Tensor,
+        dummy_run: bool = False,
+    ) -> None:
+        if dummy_run or not self.dynamic_vocab_enabled:
+            return
+        idx = input_batch.idx_mapping
+        if idx.numel() == 0:
+            return
+        assert self.dynamic_recent_ids is not None
+        idx = idx.clamp(min=0).to(torch.long)
+        tokens = last_sampled.reshape(-1)
+        rows = self.dynamic_recent_ids.index_select(0, idx)
+        self.dynamic_recent_ids[idx, :-1] = rows[:, 1:]
+        self.dynamic_recent_ids[idx, -1] = tokens.index_select(0, idx).to(
+            self.dynamic_recent_ids.dtype
+        )
+
     def compute_draft_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:
@@ -623,41 +735,75 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
+        if self.dynamic_vocab_enabled:
+            assert self.draft_token_map is not None
+            assert self.dynamic_prompt_ids is not None
+            assert self.dynamic_recent_ids is not None
+            static_logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+            num_reqs = hidden_states.shape[0]
+            safe_idx = idx_mapping.clamp(min=0).to(torch.long)
+            if num_reqs <= self.MAX_DYNAMIC_BATCH:
+                dynamic_ids = torch.cat(
+                    (
+                        self.dynamic_prompt_ids.index_select(0, safe_idx),
+                        self.dynamic_recent_ids.index_select(0, safe_idx),
+                    ),
+                    dim=1,
+                )
+                dynamic_logits = compute_draft_dynamic_logits(
+                    self.model.lm_head,
+                    hidden_states,
+                    dynamic_ids,
+                    getattr(self.model, "logits_processor", None),
+                )
+                static_vals, static_idx = static_logits.max(dim=-1)
+                dynamic_vals, dynamic_idx = dynamic_logits.max(dim=-1)
+                static_tokens = self.draft_token_map.index_select(0, static_idx)
+                dynamic_tokens = dynamic_ids.gather(
+                    1, dynamic_idx.unsqueeze(1)
+                ).squeeze(1)
+                return torch.where(
+                    dynamic_vals > static_vals, dynamic_tokens, static_tokens
+                )
+            static_idx = static_logits.argmax(dim=-1)
+            return self.draft_token_map.index_select(0, static_idx)
         if draft_logits is None and self.use_local_argmax_reduction:
-            return self.get_draft_top_tokens(hidden_states, spec_step_idx)
-
-        logits = self.compute_draft_logits(hidden_states, spec_step_idx)
-        if draft_logits is not None and self.draft_watermarker is not None:
-            sampled = self.draft_watermarker.sample(
-                logits,
-                idx_mapping,
-                temperature,
-                seeds,
-                sample_src_positions,
-                apply_temperature=True,
-                is_drafting=True,
-                logits_cache=draft_logits.values,
-                logits_cache_col=draft_step,
-                use_fp64=self.use_fp64_gumbel,
-                num_steps=num_steps,
-            )
-        elif draft_logits is not None:
-            sampled = gumbel_sample(
-                logits,
-                idx_mapping,
-                temperature,
-                seeds,
-                sample_src_positions,
-                apply_temperature=True,
-                is_drafting=True,
-                logits_cache=draft_logits.values,
-                logits_cache_col=draft_step,
-                use_fp64=self.use_fp64_gumbel,
-                logits_cache_row_mapping=draft_logits.row_mapping,
-            )
+            sampled = self.get_draft_top_tokens(hidden_states, spec_step_idx)
         else:
-            sampled = greedy_argmax(logits)
-        self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+            logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+            if draft_logits is not None and self.draft_watermarker is not None:
+                sampled = self.draft_watermarker.sample(
+                    logits,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    sample_src_positions,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=draft_logits.values,
+                    logits_cache_col=draft_step,
+                    use_fp64=self.use_fp64_gumbel,
+                    num_steps=num_steps,
+                )
+            elif draft_logits is not None:
+                sampled = gumbel_sample(
+                    logits,
+                    idx_mapping,
+                    temperature,
+                    seeds,
+                    sample_src_positions,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=draft_logits.values,
+                    logits_cache_col=draft_step,
+                    use_fp64=self.use_fp64_gumbel,
+                    logits_cache_row_mapping=draft_logits.row_mapping,
+                )
+            else:
+                sampled = greedy_argmax(logits)
+            self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+        if self.draft_token_map is not None:
+            sampled = self.draft_token_map[sampled]
         return sampled
 
     def _maybe_predict_acceptance(

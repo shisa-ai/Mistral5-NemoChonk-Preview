@@ -159,6 +159,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             seeds,
             dummy_run=dummy_run,
         )
+        self.on_propose_begin(input_batch, last_sampled, dummy_run=dummy_run)
 
         # Get the input ids and last token indices for the speculator.
         prepare_prefill_inputs(

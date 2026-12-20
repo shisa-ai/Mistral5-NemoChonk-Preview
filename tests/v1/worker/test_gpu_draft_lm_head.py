@@ -330,3 +330,141 @@ def test_quantized_target_head_copy_uses_stashed_source(
     assert head not in _LM_HEAD_BF16_SOURCES
     out = logits_processor(draft_head, hidden)
     assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
+
+
+def test_read_draft_vocab_file_validates(tmp_path):
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        read_draft_vocab_file,
+    )
+
+    path = tmp_path / "vocab.txt"
+    path.write_text("# comment\n1 3 2\n4  # trailing\n")
+    assert read_draft_vocab_file(str(path), 10) == [1, 3, 2, 4]
+    for text, match in (
+        ("1 1\n", "duplicate"),
+        ("1 10\n", "outside"),
+        ("1 x\n", "non-integer"),
+        ("# empty\n", "no token"),
+    ):
+        path.write_text(text)
+        with pytest.raises(ValueError, match=match):
+            read_draft_vocab_file(str(path), 10)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("quantization", "max_rel_err", "min_top1"),
+    [
+        ("fp8", 0.05, 0.9),
+        pytest.param("nvfp4", 0.15, 0.75, marks=requires_nvfp4),
+        (None, 0.0, 1.0),
+    ],
+)
+def test_draft_vocab_copy_matches_target_rows(
+    default_vllm_config, dist_init, monkeypatch, quantization, max_rel_err, min_top1
+):
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        draft_lm_head_copy,
+    )
+
+    head = _target_head(monkeypatch)
+    ids = torch.randperm(VOCAB, generator=torch.Generator().manual_seed(3))[:200].tolist()
+    draft_head = draft_lm_head_copy(head, quantization, ids)
+    assert draft_head.org_vocab_size == len(ids)
+    assert draft_head.draft_vocab_ids == ids
+    # 200 rows pad to 256 in the head; the logits processor drops the padding.
+    assert draft_head.num_embeddings_padded == 256
+
+    hidden = torch.randn(256, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = LogitsProcessor(VOCAB)(head, hidden).float()[:, ids]
+    out = LogitsProcessor(len(ids))(draft_head, hidden).float()
+    assert out.shape == ref.shape == (256, len(ids))
+    if quantization is None:
+        assert torch.equal(out, ref)
+    else:
+        rel_err = ((out - ref).norm() / ref.norm()).item()
+        top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
+        assert rel_err < max_rel_err
+        assert top1 > min_top1
+
+
+@requires_cuda
+@pytest.mark.parametrize("quantization", ["fp8", NVFP4])
+def test_draft_vocab_copy_matches_full_quantized_rows(
+    default_vllm_config, dist_init, monkeypatch, quantization
+):
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        draft_lm_head_copy,
+        quantized_lm_head_copy,
+    )
+
+    head = _target_head(monkeypatch)
+    ids = torch.randperm(VOCAB, generator=torch.Generator().manual_seed(5))[:1024].tolist()
+    full = quantized_lm_head_copy(head, quantization)
+    sub = draft_lm_head_copy(head, quantization, ids)
+    hidden = torch.randn(64, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = LogitsProcessor(VOCAB)(full, hidden).float()[:, ids]
+    out = LogitsProcessor(len(ids))(sub, hidden).float()
+    diff = (out - ref).abs().max().item()
+    top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
+    assert top1 > 0.99, (diff, top1)
+    assert diff < 0.05
+
+
+@requires_cuda
+@requires_nvfp4
+def test_draft_vocab_dynamic_rows_match_full_head(
+    default_vllm_config, dist_init, monkeypatch
+):
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        compute_draft_dynamic_logits,
+        draft_lm_head_copy,
+        quantized_lm_head_copy,
+    )
+
+    head = _target_head(monkeypatch)
+    subset = list(range(0, VOCAB, 4))
+    draft_head = draft_lm_head_copy(head, "nvfp4", subset)
+    full_head = quantized_lm_head_copy(head, "nvfp4")
+    hidden = torch.randn(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    token_ids = torch.tensor(
+        [[1, 2, 3, 7], [0, VOCAB - 1, 123, 3999]], device="cuda"
+    )
+    dynamic = compute_draft_dynamic_logits(
+        draft_head, hidden[:2], token_ids, LogitsProcessor(VOCAB)
+    )
+    ref = LogitsProcessor(VOCAB)(full_head, hidden[:2]).float()[
+        torch.arange(2, device="cuda").unsqueeze(1), token_ids
+    ]
+    assert dynamic.shape == ref.shape == (2, 4)
+    rel = ((dynamic.float() - ref).norm() / ref.norm()).item()
+    assert rel < 0.1, rel
+
+
+@requires_cuda
+@requires_nvfp4
+def test_draft_vocab_refresh_copies_dynamic_buffers(
+    default_vllm_config, dist_init, monkeypatch
+):
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        compute_draft_dynamic_logits,
+        draft_lm_head_copy,
+        refresh_quantized_lm_heads,
+    )
+
+    head = _target_head(monkeypatch)
+    subset = list(range(0, VOCAB, 4))
+    drafter = torch.nn.Module()
+    drafter.lm_head = draft_lm_head_copy(head, "nvfp4", subset)
+    ptrs = {k: t.data_ptr() for k, t in _tensors(drafter.lm_head).items()}
+    head.weight.data.copy_(_target_head(monkeypatch, seed=1).weight)
+    refresh_quantized_lm_heads(drafter)
+    expected = _tensors(draft_lm_head_copy(head, "nvfp4", subset))
+    for name, tensor in _tensors(drafter.lm_head).items():
+        assert tensor.data_ptr() == ptrs[name]
+        assert torch.equal(tensor, expected[name]), name
+    hidden = torch.randn(2, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    token_ids = torch.tensor([[0, VOCAB - 1], [1, 2]], device="cuda")
+    assert compute_draft_dynamic_logits(
+        drafter.lm_head, hidden, token_ids
+    ).isfinite().all()

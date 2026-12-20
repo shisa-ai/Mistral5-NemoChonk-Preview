@@ -144,8 +144,11 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
             return
 
         weight = self.get_weight_for_quantization(layer)
+        amax = getattr(layer, "_weight_amax_override", None)
+        if amax is None:
+            amax = weight_amax(weight)
         amax = amax_for_tp_weight_quant(
-            weight_amax(weight).float().reshape(1), _is_tp_sharded(layer)
+            amax.float().reshape(1), _is_tp_sharded(layer)
         )
         packed, scales, global_scale = _quantize_nvfp4(weight, amax)
 
