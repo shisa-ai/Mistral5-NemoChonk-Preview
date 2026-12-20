@@ -437,6 +437,7 @@ def _draft_lm_head_copy(
     )
     if nvfp4_amax is not None:
         head._weight_amax_override = nvfp4_amax
+    head._is_draft_lm_head_copy = True
     head.quant_method.process_weights_after_loading(head)
     _LM_HEAD_BF16_SOURCES.pop(lm_head, None)
     if vocab_ids is not None:

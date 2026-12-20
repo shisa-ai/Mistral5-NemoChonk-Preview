@@ -332,6 +332,43 @@ def test_quantized_target_head_copy_uses_stashed_source(
     assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
 
 
+@requires_cuda
+@requires_nvfp4
+def test_nvfp4_target_head_stashes_source_for_draft_copy(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """An online NVFP4 target lm_head keeps its bf16 source for a draft copy
+    and the draft copy itself does not retain a source."""
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        _LM_HEAD_BF16_SOURCES,
+        draft_lm_head_copy,
+    )
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        Nvfp4WeightOnlyOnlineLinearMethod,
+    )
+
+    model_config = SimpleNamespace(dtype=torch.bfloat16)
+    config = SimpleNamespace(
+        model_config=model_config,
+        speculative_config=SimpleNamespace(draft_lm_head_quantization="nvfp4"),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config",
+        lambda: config,
+    )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
+    head = _target_head(monkeypatch)
+    method = Nvfp4WeightOnlyOnlineLinearMethod()
+    method.kernel = SimpleNamespace(process_weights_after_loading=lambda layer: None)
+    head.quant_method = method
+    method.process_weights_after_loading(head)
+
+    assert head in _LM_HEAD_BF16_SOURCES
+    draft_head = draft_lm_head_copy(head, "nvfp4", list(range(0, VOCAB, 4)))
+    assert head not in _LM_HEAD_BF16_SOURCES
+    assert draft_head not in _LM_HEAD_BF16_SOURCES
+
+
 def test_read_draft_vocab_file_validates(tmp_path):
     from vllm.model_executor.layers.quantization.online.lm_head import (
         read_draft_vocab_file,

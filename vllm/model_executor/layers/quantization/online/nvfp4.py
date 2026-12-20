@@ -144,6 +144,24 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
             return
 
         weight = self.get_weight_for_quantization(layer)
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+        )
+
+        if isinstance(layer, ParallelLMHead) and not getattr(
+            layer, "_is_draft_lm_head_copy", False
+        ):
+            from vllm.config import get_current_vllm_config
+            from vllm.model_executor.layers.quantization.online.lm_head import (
+                stash_lm_head_source_weight,
+            )
+
+            speculative_config = get_current_vllm_config().speculative_config
+            if (
+                speculative_config is not None
+                and speculative_config.draft_lm_head_quantization is not None
+            ):
+                stash_lm_head_source_weight(layer, weight)
         amax = getattr(layer, "_weight_amax_override", None)
         if amax is None:
             amax = weight_amax(weight)
