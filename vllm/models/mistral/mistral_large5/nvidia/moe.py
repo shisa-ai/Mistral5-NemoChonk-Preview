@@ -308,7 +308,6 @@ class MistralLatentMoE(nn.Module):
             hidden_size,
             num_experts,
             out_dtype=torch.float32,
-            force_fp32_compute=True,
             prefix=f"{prefix}.gate",
         )
         self.router_biases: nn.Parameter | None = (
