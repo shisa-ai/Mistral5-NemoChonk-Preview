@@ -175,7 +175,8 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
-        shortcut_in = residual if self.has_shortcut else None
+        # Preserve the block input across fused in-place add and RMSNorm.
+        shortcut_in = residual.clone() if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
