@@ -3,64 +3,53 @@
 > [!NOTE]
 > shisa-ai fork addition for serving **Mistral 5 Nano (95B-A7B)** on a single **NVIDIA RTX PRO 6000 Blackwell (SM120, 96 GiB)**.
 
-This is an initial effort to juice up performance and get a little more "brrrr" out of the reference code.
-
 ## Results
 
-### Current GPU0 replay (2026-12-26, `24ccfaf`)
+**313.8 output tok/s** on a single stream, **361.4 output tok/s** on code, and **23,184 input tok/s** for a 6,421-token uncached prompt.
 
-At 262,144 context, median aggregate output tokens/s over three bursts of
-~1,600 prompt tokens and 128 generated tokens per request:
+**Before** is the original SM120 implementation ([`235413e`](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/commit/235413e)). **After** is the current configuration (`24ccfaf`). Both use 32K context. Values are medians of three runs.
 
-| Concurrent requests | Warm prefix | Cache disabled | Warm first token p50 (ms) | Warm end-to-end p95 (ms) |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 288.5 | 263.5 | 36.3 | 443.6 |
-| 2 | 474.5 | 408.1 | 61.0 | 539.0 |
-| 4 | 753.2 | 599.0 | 100.2 | 678.6 |
-| 8 | 1284.8 | 811.0 | 105.6 | 794.2 |
-| 16 | 1987.5 | 1040.4 | 184.2 | 1017.6 |
-| 32 | 2827.0 | 1221.0 | 336.9 | 1432.4 |
-| 64 | 3808.6 | 1347.6 | 631.8 | 2137.0 |
+### Prefill
 
-At 32K, single-stream `mtpbench` reached 313.8 tok/s with MTP and 222.7
-without it. [Both contexts, quality and strict-mode limits](docs/sm120-tuning.md#post-merge-replay).
+One request, prefix caching disabled. Input tok/s is the prompt length divided by time to first token.
 
-### Historical bring-up comparison
-
-**Before** is an early SM120 bring-up ([`235413e`](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/commit/235413e)). **After** is the 2026-12-26 default configuration (NVFP4 targets, alpha128k draft vocabulary, dynamic MTP depth). Both were measured in the same session. See [Code customizations](#code-customizations-in-this-fork) for more details.
-
-### Prefill (single request, uncached TTFT)
-
-| Prompt tokens | Before | After | Change |
+| Prompt tokens | Before (input tok/s) | After (input tok/s) | Change |
 | ---: | ---: | ---: | ---: |
-| 1,621 | 102.8 ms | **78.4 ms** | **1.31×** |
-| 3,221 | 186.1 ms | **139.0 ms** | **1.34×** |
-| 6,421 | 351.7 ms | **273.0 ms** | **1.29×** |
+| 1,621 | 15,763 | **20,867** | +32.4% |
+| 3,221 | 17,306 | **22,918** | +32.4% |
+| 6,421 | 18,255 | **23,184** | +27.0% |
 
-### Decode (single stream, `mtpbench`, 256 output tokens)
+### Decode
 
-| Output tok/s | Before | After | Change |
+Single-stream `mtpbench`, 256 output tokens per request. Multi-token prediction (MTP) is enabled by default.
+
+| Workload | Before (output tok/s) | After (output tok/s) | Change |
 | --- | ---: | ---: | ---: |
-| No MTP | 126.8 | **222.5** | **1.75×** |
-| MTP | 153.9 | **312.9** | **2.03×** |
-| MTP (code) | 178.3 | **358.4** | **2.01×** |
+| No MTP | 126.8 | **222.7** | +75.6% |
+| MTP | 153.9 | **313.8** | +103.9% |
+| MTP (code) | 178.3 | **361.4** | +102.7% |
 
-| ITL | Before | After | Change |
+| Time between tokens | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| No MTP | 7.80 ms | **4.41 ms** | **43% lower** |
-| MTP | 5.99 ms | **2.88 ms** | **52% lower** |
-| MTP (code) | 5.29 ms | **2.65 ms** | **50% lower** |
+| No MTP | 7.80 ms | **4.41 ms** | −43.5% |
+| MTP | 5.99 ms | **2.91 ms** | −51.4% |
+| MTP (code) | 5.29 ms | **2.67 ms** | −49.6% |
 
-### Concurrency (~1.6K-token prompts, 128 output tokens per request)
+### Concurrency
 
-| Concurrency | Metric | Before | After | Change |
-| ---: | --- | ---: | ---: | ---: |
-| 8 | Output tok/s | 894.8 | **1,329.0** | **1.49×** |
-| 8 | TTFT p50 | 138.8 ms | **107.7 ms** | **1.29×** |
-| 16 | Output tok/s | 1,346.9 | **1,975.4** | **1.47×** |
-| 16 | TTFT p50 | 237.8 ms | **183.9 ms** | **1.29×** |
+Total output across simultaneous requests with a warm shared prefix, 1,621 input tokens and 128 output tokens each. A dash means the original benchmark did not measure that concurrency.
 
-Medians. Concurrency uses the default prefix caching. [Ranges, cached prefill, and uncached concurrency](docs/sm120-tuning.md#beforeafter-benchmark-tables-2026-12-26).
+| Requests | Before (output tok/s) | After (output tok/s) | Change | Current first token p50 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | — | **306.5** | — | 36.7 ms |
+| 2 | — | **471.2** | — | 64.4 ms |
+| 4 | — | **736.8** | — | 98.9 ms |
+| 8 | 894.8 | **1,269.8** | +41.9% | 114.0 ms |
+| 16 | 1,346.9 | **1,961.1** | +45.6% | 183.1 ms |
+| 32 | — | **2,813.5** | — | 349.1 ms |
+| 64 | — | **3,796.2** | — | 646.8 ms |
+
+[262K and uncached results](docs/sm120-tuning.md#post-merge-replay) · [Original benchmark and ranges](docs/sm120-tuning.md#beforeafter-benchmark-tables-2026-12-26)
 
 ## How to run
 
@@ -111,7 +100,7 @@ curl http://127.0.0.1:8010/v1/chat/completions \
 - **Speculative decoding:** checkpoint MTP drafter with `num_speculative_tokens: 3`, an NVFP4 copy of the draft `lm_head`, the 131K-row draft vocabulary subset plus dynamic prompt/recent tokens, and `[[1,4,3],[5,64,2]]` dynamic depth.
 - **Online targets:** NVFP4 `lm_head`, dense MLP `.mlp.w[12]`, and `shared_experts.w2`; MXFP4 GDN `self_attn.wqkv_gate` and routed expert `down_proj`/`up_proj`. Keep GDN `o_proj` in BF16; checkpoint-native MXFP8 layers (DSA `qkv_proj`/`o_proj`, indexer `wq_b`) remain unchanged.
 - **CUDA graphs:** compact grids `decode=[1,2,4,8,16,32,64]` and `prefill=[1,2,4,8,16,32,64,128,256,512]` cut startup and graph memory with latency neutral.
-- **Context:** tested at `--max-model-len 32768`; `262144` validated with a 240,021-token prompt (pre-NVFP4 config).
+- **Context:** tested at `--max-model-len 32768` and `262144`, including uncached retrieval at 240K tokens.
 
 ## Code customizations in this fork
 
@@ -125,7 +114,7 @@ Full tables, quality gates, and rejected experiments: [docs/sm120-tuning.md](doc
 - **Compact CUDA graphs:** decode `[1,2,4,8,16,32,64]` and prefill `[1,2,4,8,16,32,64,128,256,512]` cut startup and graph memory with neutral latency.
 - **NVFP4 online targets:** `lm_head`, dense MLP `.mlp.w[12]`, and `shared_experts.w2` use NVFP4 (`nvfp4_weight_only`); `wqkv_gate` and routed experts use MXFP4. E2E -0.4% to -3.4% vs MXFP8/MXFP4; 2026-12-26 decode step -26% to -27% vs checkpoint, -5% to -8% vs previous default. [Details](docs/sm120-tuning.md#nvfp4-online-targets-2026-12-21)
 - **Quantized heads:** FP32 `head_dtype` widens the quantized projection's **output**; it does not perform an FP32 projection. The NVFP4 draft copy is derived from the BF16 source, not the packed target; when the target `lm_head` is NVFP4, its source is stashed for the draft copy. Supply fresh BF16 weights to change the shared head; draft-only updates can omit an unchanged head.
-- **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy; dynamic depth is `[[1,4,3],[5,64,2]]`. E2E p50 -0.9% to -3.5% single-stream, -2.2%/-3.1% conc 8/16. Held-out `mtpbench` (10 prompts, 256 tokens): output 312.9 tok/s, acceptance 0.397; reproduce with `benchmarks/benchmark_mtpbench.py`. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20)
+- **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy; dynamic depth is `[[1,4,3],[5,64,2]]`. E2E p50 -0.9% to -3.5% single-stream, -2.2%/-3.1% conc 8/16. Reproduce the decode results with `benchmarks/benchmark_mtpbench.py`. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20)
 - **MTP residual fix:** the draft MoE now reads the residual before the in-place update. Held-out `mtpbench` output +10%, conc 8/16 +2.3%/+1.3%. [Details](docs/sm120-tuning.md#upstream-backports-2026-12-26)
 - **Long-prompt prefill:** the sparse indexer scores Nano's 4 real heads instead of 32 padded ones. Cold TTFT -10% at 100K tokens, -18% at 185K. [Details](docs/sm120-tuning.md#upstream-backports-2026-12-26)
 - **MoE router gate:** BF16 router gate GEMM (no forced FP32 compute) for the SM120 path.
