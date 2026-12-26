@@ -3,62 +3,53 @@
 > [!NOTE]
 > shisa-ai fork addition for serving **Mistral 5 Nano (95B-A7B)** on a single **NVIDIA RTX PRO 6000 Blackwell (SM120, 96 GiB)**.
 
-## Results
+This is an initial effort to juice up performance and get a little more "brrrr" out of the reference code.
 
-Detailed tables, quality gates, and rejected experiments: [docs/sm120-tuning.md](docs/sm120-tuning.md). Workspace evidence: [sm120-tuning/NEMOCHONK.md](https://github.com/shisa-ai/sm120-tuning/blob/main/NEMOCHONK.md).
+## Results
 
 **Current defaults (2026-12-26 GPU0 matched check):**
 - Decode step time: -26.4% to -27.1% single-stream and -16.3% to -19.0% concurrent/mixed vs the original checkpoint (`QUANT_CONFIG=off`); -5.2% to -8.2% single-stream and -1.2% to -3.6% concurrent/mixed vs the previous MXFP8/MXFP4 default.
 - E2E p50 (checkpoint -> current): short 528.7 -> 377.0 ms; long 6K 862.9 -> 666.9 ms.
 - Quality: smoke 10/10, GSM8K 98/100, broader 14/14, translation chrF-lite 40.13 (threshold 30).
-- Table: [docs/sm120-tuning.md#current-defaults-2026-12-26](docs/sm120-tuning.md#current-defaults-2026-12-26); raw summary: [nvfp4-vs-baseline-gpu0-summary.json](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/nvfp4-vs-baseline-gpu0-summary.json).
+- Table: [docs/sm120-tuning.md#current-defaults-2026-12-26](docs/sm120-tuning.md#current-defaults-2026-12-26).
 
-**Before / After (2026-12-18):** Before is the early SM120 bring-up; After is the initial tuned configuration. Later changes are under [Progression](#progression).
-
-### Decode (single stream, 25-token prompt, 128 output tokens)
-
-| Metric | Before | After | Change |
-| --- | --- | --- | --- |
-| Output throughput | 124.5 tok/s (121.0–132.3) | **219.4 tok/s** (219.3–225.5) | **1.76×** |
-| ITL | 6.16 ms (5.69–6.28) | **4.29 ms** (4.16–4.29) | **30% lower** |
-| TTFT | 245.4 ms (244.6–260.5) | **38.5 ms** (38.3–38.8) | **6.4× lower** |
+**Before / After:** Before is the early SM120 bring-up; After is the current 2026-12-26 default configuration (NVFP4 targets, alpha128k draft vocabulary, dynamic MTP depth). Implementation details and PR links are under [Code customizations](#code-customizations-in-this-fork).
 
 ### Prefill (single request, TTFT)
 
 | Prompt tokens | Before TTFT | After TTFT | Before prompt tok/s | After prompt tok/s | Change |
 | --- | --- | --- | --- | --- | --- |
-| 1,624 (warm) | 251.0 ms (250.7–327.4) | **45.4 ms** (44.9–45.8; cold first run 115.5 ms) | 6.5k | **35.8k** | **5.5×** |
-| 1,621 | not measured | **44.0 ms** | — | **36.8k** | — |
-| 3,221 | not measured | **121.6 ms** | — | **26.5k** | — |
-| 6,421 | not measured | **212.4 ms** | — | **30.2k** | — |
+| 1,624 (warm) | 251.0 ms (250.7–327.4) | **36.5 ms** (35.9–37.2) | 6.5k | **44.5k** (43.6k–45.2k) | **6.9×** |
+| 1,621 | not measured | **35.1 ms** (34.5–35.6) | — | **46.2k** (45.5k–46.9k) | — |
+| 3,221 | not measured | **41.8 ms** | — | **77.0k** | — |
+| 6,421 | not measured | **71.2 ms** (71.1–71.3) | — | **90.2k** (90.0k–90.3k) | — |
 
-TTFT is prefill-only; the 1,624-token row comes from the long prompt in the decode benchmark, while the final 1,621/3,221/6,421 rows use the dedicated prefill benchmark.
+TTFT is prefill-only; the 1,624-token row comes from the long prompt in the decode benchmark, while the 1,621/3,221/6,421 rows use the dedicated prefill benchmark. After values use the default prefix caching (warm shared prompt prefix); with prefix caching off, cold prefill TTFT is 78.6 / 138.3 / 271.2 ms ([details](docs/sm120-tuning.md#beforeafter-benchmark-tables-2026-12-26)).
+
+### Decode (single stream, 25-token prompt, 128 output tokens)
+
+| Metric | Before | After | Change |
+| --- | --- | --- | --- |
+| Output throughput | 124.5 tok/s (121.0–132.3) | **307.6 tok/s** (267.4–353.3) | **2.47×** |
+| ITL | 6.16 ms (5.69–6.28) | **3.05 ms** (2.62–3.54) | **51% lower** |
+| TTFT | 245.4 ms (244.6–260.5) | **29.4 ms** (29.3–29.6) | **8.3× lower** |
 
 ### Concurrency (~1.6K-token prompts, 128 output tokens per request)
 
 | Concurrency | Metric | Before | After | Change |
 | --- | --- | --- | --- | --- |
-| 8 | Output throughput | 396.7 tok/s | **1,036.9 tok/s** | **2.61×** |
-| 8 | TTFT p50 / max | 1,367.8 / 1,577.4 ms | **138.8 / 139.3 ms** | **9.9× / 11.3× lower** |
-| 16 | Output throughput | not measured | **1,644.2 tok/s** | — |
-| 16 | TTFT p50 / max | not measured | **206.9 / 207.9 ms** | — |
+| 8 | Output throughput | 396.7 tok/s | **1,251.8 tok/s** (1,219.3–1,284.2) | **3.16×** |
+| 8 | TTFT p50 / max | 1,367.8 / 1,577.4 ms | **135.4 / 135.6 ms** | **10.1× / 11.6× lower** |
+| 16 | Output throughput | not measured | **1,894.4 tok/s** (1,892.0–1,896.8) | — |
+| 16 | TTFT p50 / max | not measured | **187.6 / 187.9 ms** | — |
 
-### Historical FLA decode microbenchmark
-
-The GDP decode kernel runs 24 heads with `K=128`, `V=64`, and an FP32 recurrent state. On SM120, changing the value tile from `BV=32` to `BV=8` spreads the same state work over 4× more blocks: **24.57 µs → 12.29 µs per layer** for the 4-token speculative window (12 Householder steps) under CUDA graph replay.
-
-### Progression
-
-- **2026-12-19:** PR #15 fused GDP decode + SM120 tile selector, compact CUDA graphs, NVFP4 draft `lm_head` copy, and MXFP4 `wqkv_gate`/routed targets: decode step -5.9% to -8.1% vs previous main; quality smoke 10/10, GSM8K 97-98/100, broader 14/14, translation chrF-lite 40.68. [Details](docs/sm120-tuning.md#2026-12-19-matched-validation).
-- **2026-12-20:** MTP draft vocabulary subset (131K rows + dynamic prompt/recent tokens) and `[[1,4,3],[5,64,2]]` dynamic depth: E2E p50 -0.9% to -3.5% single-stream, -1.4%/-1.6% at conc 8/16 (-2.2%/-3.1% with the schedule), -6.6% translation E2E p50; quality chrF-lite 42.18. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20).
-- **2026-12-20 regression checks (`20ab0f7` -> `65cd9d3`):** matched two-card A/B; cold-cache first-request TTFT 386.7 -> 37.8 ms, median decode steps slightly faster, throughput varied with draft acceptance. [Table and notes](docs/sm120-tuning.md#2026-12-20-regression-checks).
-- **2026-12-21:** NVFP4 online targets for `lm_head`, dense MLP `.mlp.w[12]`, and `shared_experts.w2`: E2E -0.4% to -3.4% vs the same-day MXFP8/MXFP4 baseline; quality smoke 10/10, GSM8K 97/100, broader 14/14, chrF-lite 37.70. [Details](docs/sm120-tuning.md#nvfp4-online-targets-2026-12-21).
+Medians with min–max across repeats; concurrency uses the default prefix caching.
 
 ## How to run
 
 ### Install this fork on SM120
 
-Use Linux, a CUDA 13.x toolkit (`nvcc` on `PATH`), a compatible NVIDIA driver, Git and `uv`. The upstream instructions below target a different repository and different Blackwell GPUs. For a source build on the RTX PRO 6000:
+Use Linux, a CUDA 13.x toolkit (`nvcc` on `PATH`), a compatible NVIDIA driver, Git and `uv`. For a source build on the RTX PRO 6000:
 
 ```bash
 git clone https://github.com/shisa-ai/Mistral5-NemoChonk-Preview.git
@@ -71,17 +62,11 @@ uv pip install -e . --no-build-isolation
 .venv/bin/python -c 'import torch, vllm; print(vllm.__file__, torch.cuda.get_device_capability())'
 ```
 
-Expect this checkout's `vllm/__init__.py` and `(12, 0)`. Select the intended GPU with `CUDA_VISIBLE_DEVICES` on multi-GPU machines. Reduce `MAX_JOBS` if the build runs out of host memory.
-
 ### Serve Nano
 
-Launch the server from the activated environment:
+Launch the server from the activated environment (run from the repository root; the retained 131K draft vocabulary list is included as `mistral5-mtp-draft-vocab-alpha128k.txt`):
 
 ```bash
-# Download the 131K draft vocabulary list used by the retained config.
-curl -fsSL -o mistral5-mtp-draft-vocab-alpha128k.txt \
-  https://raw.githubusercontent.com/shisa-ai/sm120-tuning/main/nemochonk/data/mistral5-mtp-draft-vocab-alpha128k.txt
-
 vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --host 127.0.0.1 --port 8010 --served-model-name nemochonk \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
@@ -93,10 +78,6 @@ vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64],"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,64,128,256,512]}'
 ```
 
-Workspace launcher with these defaults: [run-mistral-nemochonk.sh](https://github.com/shisa-ai/sm120-tuning/blob/main/run-mistral-nemochonk.sh).
-
-For an offline checkpoint, pass its local directory instead of the Hugging Face model ID and set `HF_HUB_OFFLINE=1`. `--max-model-len 32768` is the tested serving length; raise it as needed.
-
 Smoke check:
 
 ```bash
@@ -104,28 +85,6 @@ curl http://127.0.0.1:8010/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"nemochonk","messages":[{"role":"user","content":"What is 17 * 23?"}],"max_tokens":32}'
 ```
-
-### Reproduce the serving checks
-
-Use an idle `nemochonk` server with metrics enabled. From the repository root in a second terminal:
-
-```bash
-.venv/bin/python benchmarks/benchmark_nemochonk.py --repeats 5 --quality > run.jsonl
-```
-
-For startup measurements, run `date +%s.%N > launch.time` immediately before launching the server, redirect the server's output with `> server.log 2>&1`, and start the client while the server loads. Do not send the smoke request first. Run twice to distinguish initial launch from a restart with populated caches:
-
-```bash
-.venv/bin/python benchmarks/benchmark_nemochonk.py \
-  --started-at "$(<launch.time)" --server-log server.log --repeats 10 \
-  --gsm8k /path/to/gsm8k-test.jsonl --count 100 > run.jsonl
-```
-
-To test cold compilation without clearing existing caches, set `c=$(mktemp -d)` in the server shell and export `VLLM_CACHE_ROOT="$c/vllm" TRITON_CACHE_DIR="$c/triton" TORCHINDUCTOR_CACHE_DIR="$c/inductor" CUDA_CACHE_PATH="$c/cuda"` before launching. Reuse those directories for the warm restart. Add `--jit-monitor-mode error` to the server command to fail if a monitored kernel compiles during inference.
-
-The client polls `/health`, then records launch-to-ready time, graph and KV memory, the first request and repeated short, 2K, 6K, concurrent (8/16), mixed decode/prefill and 25K prefill cases. Each request has a unique cache salt. Streaming timings include reasoning tokens; throughput includes prefill. `decode_ms_per_step` is summed server request decode time divided by per-request draft steps, **not** a GPU kernel timer. `acceptance` is accepted/proposed draft tokens; `accepted_per_step` excludes the target's own token. Compare medians by `case` on the same hardware, excluding `first`.
-
-`--quality` checks arithmetic, reasoning, Japanese, Python, a tool call and a strict JSON schema. `--gsm8k` includes these checks and scores the last number in the answer against the first `--count` rows of [OpenAI GSM8K](https://huggingface.co/datasets/openai/gsm8k/tree/740312add88f781978c0658806c59bc2815b9866/main) (`main`, test split in dataset order, one `question`/`answer` object per line, batches of eight). Use `--repeats 0` for quality only. To isolate attention quantization, change only `self_attn\\.wqkv_gate$` from `mxfp4` to `mxfp8` and rerun on the same rows.
 
 ## Optimal configuration
 
@@ -138,26 +97,22 @@ The client polls `/health`, then records launch-to-ready time, graph and KV memo
 
 ## Code customizations in this fork
 
-- **SM120 Humming MXFP4 routed experts:** added `MistralSm120HummingMxfp4MoEMethod` to run the checkpoint's MXFP4 routed experts through Humming W4A8 kernels on SM120, with indexed/grouped dispatch.
+Full tables, quality gates, and rejected experiments: [docs/sm120-tuning.md](docs/sm120-tuning.md).
+
+- **SM120 Humming MXFP4 routed experts:** added `MistralSm120HummingMxfp4MoEMethod` to run the checkpoint's MXFP4 routed experts through Humming W4A8 kernels on SM120, with indexed/grouped dispatch. [Details](docs/sm120-tuning.md#2026-12-19-matched-validation)
 - **SM120 sparse-MQA attention:** with an FP8 cache and no decode context parallelism, startup precompiles the BF16 split kernels for short prefills. Decode capture warms only the FP8 path and the shared merge kernel.
-- **SM120 low-latency BF16 paths:** enabled the cuteDSL low-latency BF16 GEMM for SM120 MoE gates and GDN decay/beta projections (`GateLinear`, `MistralGDPAttention`).
-- **SM120 skinny GEMMs:** added tuned plans for GDN `wqkv_gate`, `o_proj`, `w_decay_beta`, sparse indexer `wk_weights_proj`, and latent MoE up/down shapes.
-- **GDP decode:** fused Triton Householder verification uses `log1p` for small decays and writes directly into the output for pure verification batches. For `V=64` on SM120 GPUs with at least 160 SMs, it uses one warp and `BV=8` below 192 decode tokens, `BV=32` otherwise. Generic FLA tiling is unchanged from upstream.
+- **SM120 low-latency BF16 paths:** enabled the cuteDSL low-latency BF16 GEMM for SM120 MoE gates and GDN decay/beta projections (`GateLinear`, `MistralGDPAttention`). [#23](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/23)
+- **SM120 skinny GEMMs:** added tuned plans for GDN `wqkv_gate`, `o_proj`, `w_decay_beta`, sparse indexer `wk_weights_proj`, and latent MoE up/down shapes. [#25](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/25)
+- **GDP decode:** fused Triton Householder verification uses `log1p` for small decays and writes directly into the output for pure verification batches. For `V=64` on SM120 GPUs with at least 160 SMs, it uses one warp and `BV=8` below 192 decode tokens, `BV=32` otherwise. Generic FLA tiling is unchanged from upstream. Decode step -6% to -8% vs prior main. [#15](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/15) [#26](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/26)
+- **Compact CUDA graphs:** decode `[1,2,4,8,16,32,64]` and prefill `[1,2,4,8,16,32,64,128,256,512]` cut startup and graph memory with neutral latency.
+- **NVFP4 online targets:** `lm_head`, dense MLP `.mlp.w[12]`, and `shared_experts.w2` use NVFP4 (`nvfp4_weight_only`); `wqkv_gate` and routed experts use MXFP4. E2E -0.4% to -3.4% vs MXFP8/MXFP4; 2026-12-26 decode step -26% to -27% vs checkpoint, -5% to -8% vs previous default. [Details](docs/sm120-tuning.md#nvfp4-online-targets-2026-12-21)
 - **Quantized heads:** FP32 `head_dtype` widens the quantized projection's **output**; it does not perform an FP32 projection. The NVFP4 draft copy is derived from the BF16 source, not the packed target; when the target `lm_head` is NVFP4, its source is stashed for the draft copy. Supply fresh BF16 weights to change the shared head; draft-only updates can omit an unchanged head.
-- **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy.
+- **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy; dynamic depth is `[[1,4,3],[5,64,2]]`. E2E p50 -0.9% to -3.5% single-stream, -2.2%/-3.1% conc 8/16. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20)
 - **MoE router gate:** BF16 router gate GEMM (no forced FP32 compute) for the SM120 path.
 - **Tool-call serialization:** backported upstream Mistral fix with parser/renderer tests.
 - **Sparse-MQA draft metadata:** graph replay reads the final query boundary on device and maps padding to request zero.
-- **Streaming parser cache / startup warmup:** `StreamingParserEngine` caches the drop-terminal lexer shape. Mistral warms its grammar tokenizer after worker creation; unconstrained text without tools skips grammar generation.
-- **Local checkpoint scan:** made local-directory safetensors header scanning use a sorted glob instead of `list_safetensors`.
-
-## Caveats
-
-- Current quality gates (NVFP4 default): smoke 10/10, GSM8K 98/100, broader 14/14, translation chrF-lite 40.13 over 25 rows against prior Chotto references, not human gold. They are regression gates, not a full production human-quality evaluation.
-- The larger quality panels (quick board, cospa-shisa, official 336) were run on the pre-NVFP4 office-pool route or the Unbound weights, not on the NVFP4 default.
-- Host load was elevated during some runs; use matched repeated rows and acceptance-normalized step time. Earlier 2026-12-18 numbers above predate the fused GDP decode, compact graphs, draft NVFP4 copy, and MXFP4/NVFP4 target changes.
-- Rejected with evidence: b12x linear backend (+4-5% step), CUTLASS/FlashInfer CUTLASS fallback (~2x slower), `o_proj` MXFP8 (flat/slower), NVFP4 `o_proj` (broader 13/14), grouped Humming MoE (+2% step), F16 accumulation (unsupported for block-scaled layers), PR #21 (no reliable MTP decode gain), and the individual NVFP4 head-only/shared-w1 arms. Full list: [docs/sm120-tuning.md#rejected-experiments](docs/sm120-tuning.md#rejected-experiments).
-- 262K serving was exercised with a 240K-token prompt rather than the full 262K limit (pre-NVFP4 config); single-GPU results only.
+- **Streaming parser cache / startup warmup:** `StreamingParserEngine` caches the drop-terminal lexer shape. Mistral warms its grammar tokenizer after worker creation; unconstrained text without tools skips grammar generation. Cold-start TTFT 386.7 → 37.8 ms. [Details](docs/sm120-tuning.md#2026-12-20-regression-checks) [#24](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/24)
+- **Local checkpoint scan:** made local-directory safetensors header scanning use a sorted glob instead of `list_safetensors`. [#22](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/22)
 
 ---
 

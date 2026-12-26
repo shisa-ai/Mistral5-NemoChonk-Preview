@@ -1,9 +1,7 @@
 # SM120 tuning results and evidence
 
 Detailed results for the shisa-ai Mistral 5 Nano (95B-A7B) SM120 tuning work.
-The fork summary is in [README.md](../README.md); workspace methodology and
-raw artifacts are in
-[sm120-tuning/NEMOCHONK.md](https://github.com/shisa-ai/sm120-tuning/blob/main/NEMOCHONK.md).
+The fork summary is in [README.md](../README.md).
 
 All measurements use one RTX PRO 6000 Blackwell (SM120, 96 GiB), model snapshot
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`, `--max-model-len 32768`,
@@ -57,13 +55,54 @@ Quality gates (smoke / GSM8K / broader / translation chrF-lite threshold 30):
 | previous default | 10/10 | 96/100 (12, 37, 58, 93) | 14/14 | 41.72 |
 | NVFP4 default | 10/10 | 98/100 (12, 93) | 14/14 | 40.13 |
 
-Evidence:
-[summary](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/nvfp4-vs-baseline-gpu0-summary.json),
-[rows](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/nvfp4-vs-baseline-gpu0-workloads.jsonl).
+## Before/After benchmark tables (2026-12-26)
+
+GPU0, 32K, launcher defaults (NVFP4 targets, alpha128k draft vocabulary,
+dynamic MTP depth), 64 sequences / 8192 batched tokens, 0.90 memory, Humming,
+the benchmark client (`bench_nemochonk.py`). Before rows are the early 2026-12-18
+bring-up; After rows are the current default configuration. Values are medians
+with min–max across repeats (decode 3, prefill 2, concurrency 2). Warm rows use
+the default prefix caching (`enable_prefix_caching=True`), so repeated prompt
+text hits the shared prefix cache; cold rows use `--no-enable-prefix-caching`.
+
+### Prefill (single request, TTFT)
+
+| Prompt tokens | Before TTFT | After TTFT (warm) | Before prompt tok/s | After prompt tok/s | Change |
+| --- | --- | --- | --- | --- | --- |
+| 1,624 (long prompt) | 251.0 ms (250.7–327.4) | **36.5 ms** (35.9–37.2) | 6.5k | **44.5k** (43.6k–45.2k) | **6.9×** |
+| 1,621 | not measured | **35.1 ms** (34.5–35.6) | — | **46.2k** (45.5k–46.9k) | — |
+| 3,221 | not measured | **41.8 ms** | — | **77.0k** | — |
+| 6,421 | not measured | **71.2 ms** (71.1–71.3) | — | **90.2k** (90.0k–90.3k) | — |
+
+Cold prefill (prefix caching off):
+
+| Prompt tokens | TTFT | prompt tok/s |
+| --- | --- | --- |
+| 1,624 (long prompt) | 79.4 ms (78.4–80.7) | 20.5k (20.1k–20.7k) |
+| 1,621 | 78.6 ms (78.3–78.9) | 20.6k (20.5k–20.7k) |
+| 3,221 | 138.3 ms (138.1–138.4) | 23.3k |
+| 6,421 | 271.2 ms (270.9–271.5) | 23.7k (23.6k–23.7k) |
+
+### Decode (single stream, 25-token prompt, 128 output tokens)
+
+| Metric | Before | After | Change |
+| --- | --- | --- | --- |
+| Output throughput | 124.5 tok/s (121.0–132.3) | **307.6 tok/s** (267.4–353.3) | **2.47×** |
+| ITL | 6.16 ms (5.69–6.28) | **3.05 ms** (2.62–3.54) | **51% lower** |
+| TTFT | 245.4 ms (244.6–260.5) | **29.4 ms** (29.3–29.6) | **8.3× lower** |
+
+### Concurrency (~1.6K-token prompts, 128 output tokens per request)
+
+| Concurrency | Metric | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| 8 | Output throughput | 396.7 tok/s | **1,251.8 tok/s** (1,219.3–1,284.2) | **3.16×** |
+| 8 | TTFT p50 / max | 1,367.8 / 1,577.4 ms | **135.4 / 135.6 ms** (p50 range 110.6–160.3) | **10.1× / 11.6× lower** |
+| 16 | Output throughput | not measured | **1,894.4 tok/s** (1,892.0–1,896.8) | — |
+| 16 | TTFT p50 / max | not measured | **187.6 / 187.9 ms** (p50 range 185.7–189.5) | — |
 
 ## NVFP4 online targets (2026-12-21)
 
-Launcher commit `396ff5d` changed the online targets from MXFP8 `lm_head` +
+The retained launcher changed the online targets from MXFP8 `lm_head` +
 MXFP4 `wqkv_gate`/routed `down_proj`/`up_proj` to NVFP4
 (`nvfp4_weight_only`) for `lm_head`, dense MLP `.mlp.w[12]`, and
 `shared_experts.w2`, keeping MXFP4 for `wqkv_gate` and routed experts. Fork
@@ -102,11 +141,6 @@ Quality gates for the screened arms:
 default includes shared `w2` only. The shared-experts MXFP4/Hadamard probe
 failed at engine startup.
 
-Evidence:
-[summary](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/nvfp4-target-summary.json),
-[quality](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/nvfp4-target-quality.json),
-[rows](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/nvfp4-target-workloads.jsonl).
-
 ## MTP draft vocabulary and dynamic schedule (2026-12-20)
 
 Fork `fad822b` adds `draft_vocab_file`: a 131,072-row NVFP4 draft `lm_head`
@@ -137,10 +171,6 @@ prompts, 256 tokens): mean E2E 1044.3 -> 998.8 ms (-4.4%), output 245.1 ->
 Quality: smoke 10/10, broader 14/14, translation 25/25 mean chrF-lite 42.18.
 262K validation: 27.37 GiB KV cache, startup 41.3 s, 240,021-token prompt TTFT
 16.12 s / E2E 16.13 s.
-
-Evidence:
-[summary](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/mtp-vocab-summary.json),
-[rows](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/mtp-vocab-workloads.jsonl).
 
 ## 2026-12-20 regression checks
 
@@ -224,16 +254,3 @@ against prior Chotto references). 262K serving was validated with a
 - PR #21 (fused GDP gate): no reliable MTP decode gain.
 - NVFP4 head-only and shared-w1 arms: not retained; shared-w2 is in the default.
 - Shared-experts MXFP4/Hadamard probe: failed at engine startup.
-
-## Caveats
-
-- Quality gates are smoke/GSM8K/broader/translation regression checks, not a
-  full production human-quality evaluation. Translation references are prior
-  Chotto model outputs, not human gold.
-- The larger quality panels (quick board, cospa-shisa, official 336) were run
-  on the pre-NVFP4 office-pool route (2026-12-18/19) or the Unbound weights
-  (2026-12-25/26), not on the retained NVFP4 default.
-- Host load was elevated during some runs; use matched, repeated rows and
-  acceptance-normalized step time rather than single raw E2E rows.
-- The 240K-prompt 262K validation predates the NVFP4 target default.
-- Single-GPU (TP=1) results only.
