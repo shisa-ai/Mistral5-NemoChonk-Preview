@@ -9,9 +9,11 @@ import pytest
 from mistral_common.exceptions import InvalidMessageStructureException
 from mistral_common.guidance.grammar_factory import GrammarFactory
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, SpecialTokens
+from PIL import Image
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.utils import encode_image_url
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tokenizers.mistral import (
     MistralTokenizer,
@@ -2394,3 +2396,21 @@ def test_apply_chat_template_accepts_renderer_kwargs(
     )
 
     assert isinstance(token_ids, list) and token_ids
+
+
+def test_apply_chat_template_accepts_responses_api_parts() -> None:
+    """Responses API content parts render like their Chat Completions twins."""
+    tokenizer = MistralTokenizer.from_pretrained("mistralai/Magistral-Small-2509")
+    url = encode_image_url(Image.new("RGB", (32, 32)))
+
+    def render(text_in: str, text_out: str, image: dict[str, Any]) -> list[int]:
+        messages: list[Any] = [
+            {"role": "user", "content": [{"type": text_in, "text": "Hi"}, image]},
+            {"role": "assistant", "content": [{"type": text_out, "text": "Hello"}]},
+            {"role": "user", "content": [{"type": text_in, "text": "Bye"}]},
+        ]
+        return tokenizer.apply_chat_template(messages)
+
+    assert render(
+        "input_text", "output_text", {"type": "input_image", "image_url": url}
+    ) == render("text", "text", {"type": "image_url", "image_url": {"url": url}})
