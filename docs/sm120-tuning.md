@@ -105,6 +105,21 @@ MTP uses depth 3 for single-stream decode; no MTP disables speculative decoding.
 | 16 | Output throughput | not measured | **1,894.4 tok/s** (1,892.0–1,896.8) | — |
 | 16 | TTFT p50 / max | not measured | **187.6 / 187.9 ms** (p50 range 185.7–189.5) | — |
 
+## API compatibility (2026-12-26)
+
+| Request | Before | After | Source |
+| --- | --- | --- | --- |
+| Responses `input_text` / `output_text` / `input_image` parts | 400 | accepted | [#36](https://github.com/mistral/Mistral5-NemoChonk-Preview/issues/36) |
+| Responses `tool_choice` `required` or named | not enforced | grammar-constrained | [vllm#77667](https://github.com/vllm-project/vllm/pull/77667) |
+| `thinking_token_budget` | never triggered | enforced | [vllm#76178](https://github.com/vllm-project/vllm/pull/76178) |
+| Effort `medium` / `xhigh` | 400 | served as `high` / `max` | `--reasoning-effort-map` |
+
+Live check on GPU0 at 32K: text and image parts returned correct answers, a
+20-token budget stopped thinking at 20 tokens, and `/v1/messages` accepted all
+five effort levels. For a prompt that needs no tool, `required` produced a call
+in 6/6 requests and a named tool in 4/6: text before the call is allowed, so a
+call is not guaranteed before the token limit.
+
 ## NVFP4 online targets (2026-12-21)
 
 The retained launcher changed the online targets from MXFP8 `lm_head` +

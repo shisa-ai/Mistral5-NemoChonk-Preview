@@ -72,6 +72,7 @@ vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "draft_lm_head_quantization": "nvfp4", "draft_vocab_file": "mistral5-mtp-draft-vocab-alpha128k.txt", "num_speculative_tokens_per_batch_size": [[1,4,3],[5,64,2]]}' \
   --max-model-len 32768 --reasoning-parser mistral \
   --enable-auto-tool-choice --tool-call-parser mistral \
+  --reasoning-effort-map '{"medium":"high","xhigh":"max"}' \
   --linear-backend humming \
   --quantization-config '{"targets":{"re:.*lm_head$":"nvfp4_weight_only","re:.*self_attn\\.wqkv_gate$":"mxfp4","re:.*routed_expert_down_proj$":"mxfp4","re:.*routed_expert_up_proj$":"mxfp4","re:.*\\.mlp\\.w[12]$":"nvfp4_weight_only","re:.*shared_experts\\.w2$":"nvfp4_weight_only"}}' \
   --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64],"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,64,128,256,512]}'
@@ -109,6 +110,7 @@ Full tables, quality gates, and rejected experiments: [docs/sm120-tuning.md](doc
 - **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy; dynamic depth is `[[1,4,3],[5,64,2]]`. E2E p50 -0.9% to -3.5% single-stream, -2.2%/-3.1% conc 8/16. Held-out `mtpbench` (10 prompts, 256 tokens): mean E2E 867.6 ms, output 295.1 tok/s, acceptance 0.351; reproduce with `benchmarks/benchmark_mtpbench.py`. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20)
 - **MoE router gate:** BF16 router gate GEMM (no forced FP32 compute) for the SM120 path.
 - **Tool-call serialization:** backported upstream Mistral fix with parser/renderer tests.
+- **API compatibility:** Responses API content parts, forced tool calls, and `thinking_token_budget` work with the Mistral tokenizer; the effort map accepts Claude Code's `medium`/`xhigh`. [Details](docs/sm120-tuning.md#api-compatibility-2026-12-26)
 - **Sparse-MQA draft metadata:** graph replay reads the final query boundary on device and maps padding to request zero.
 - **Streaming parser cache / startup warmup:** `StreamingParserEngine` caches the drop-terminal lexer shape. Mistral warms its grammar tokenizer after worker creation; unconstrained text without tools skips grammar generation. Cold-start TTFT 386.7 → 37.8 ms. [Details](docs/sm120-tuning.md#2026-12-20-regression-checks) [#24](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/24)
 - **Local checkpoint scan:** made local-directory safetensors header scanning use a sorted glob instead of `list_safetensors`. [#22](https://github.com/mistral/Mistral5-NemoChonk-Preview/pull/22)
