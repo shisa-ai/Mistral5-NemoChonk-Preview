@@ -39,6 +39,9 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.kernels.attention.dsa.mqa_prefill_logits import (
+    mqa_prefill_logits,
+)
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -642,6 +645,7 @@ def sparse_attn_indexer(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    prefill_num_heads: int = 0,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -1014,6 +1018,18 @@ def sparse_attn_indexer(
                         )
                         row_starts = cu_seqlen_ks[rows]
                         row_ends = cu_seqlen_ke[rows]
+                    elif prefill_num_heads:
+                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        logits = mqa_prefill_logits(
+                            q_slice_cast[rows],
+                            k_quant_cast,
+                            k_scale_cast,
+                            prefill_weights[tokens],
+                            cu_seqlen_ks[rows],
+                            cu_seqlen_ke[rows],
+                            chunk.max_seqlen_k,
+                            prefill_num_heads,
+                        )
                     else:
                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
                             q_slice_cast[rows],
@@ -1355,6 +1371,7 @@ def sparse_attn_indexer_fake(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    prefill_num_heads: int = 0,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1399,6 +1416,7 @@ class SparseAttnIndexer(CustomOp):
         candidate_write: bool = False,
         cache_layout: str | None = None,
         skip_topk_buffer_clear: bool = False,
+        prefill_num_heads: int = 0,
     ):
         super().__init__()
         self.k_cache = k_cache
@@ -1413,6 +1431,9 @@ class SparseAttnIndexer(CustomOp):
         # Set when the caller already filled topk_indices_buffer[:num_tokens]
         # with -1 earlier in the forward.
         self.skip_topk_buffer_clear = skip_topk_buffer_clear
+        # Leading heads that prefill scores when the rest only pad `q_quant` to a
+        # head count DeepGEMM supports; 0 scores all heads with DeepGEMM.
+        self.prefill_num_heads = prefill_num_heads
         self.use_fp4_cache = use_fp4_cache
         self.compress_ratio = compress_ratio
         # Physical layout override for the insert/gather kernels ("NORMAL" =
@@ -1568,6 +1589,7 @@ class SparseAttnIndexer(CustomOp):
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
             dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
+            prefill_num_heads=self.prefill_num_heads,
         )
 
     def forward_xpu(

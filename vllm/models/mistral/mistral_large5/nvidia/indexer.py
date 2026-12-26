@@ -652,6 +652,13 @@ class MistralLarge5Indexer(nn.Module):
             topk_indices_buffer,
             skip_k_cache_insert=self.use_fused_fp8,
             skip_topk_buffer_clear=self.use_fused_fp8,
+            prefill_num_heads=(
+                self.n_heads
+                if self.n_heads_padded != self.n_heads
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+                else 0
+            ),
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
