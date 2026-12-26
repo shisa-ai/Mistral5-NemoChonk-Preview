@@ -15,6 +15,10 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     FUSED_MQA_TOPK_MAX_ROWS,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.kernels.attention.dsa.paged_mqa_topk import (
+    paged_mqa_topk_request,
+    use_paged_mqa_topk,
+)
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
@@ -1086,6 +1090,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
+        self.paged_mqa_topk_eligible = (
+            cfg is not None
+            and self.compress_ratio == 1
+            and self.dcp_world_size == 1
+            and not self.use_pcp
+            and use_paged_mqa_topk(
+                num_heads=getattr(cfg, "index_n_heads", 0),
+                head_dim=getattr(cfg, "index_head_dim", 0),
+                topk=getattr(cfg, "index_topk", 0),
+                block_size=self.kv_cache_spec.block_size,
+                fp4_cache=self.indexer_uses_fp4,
+            )
+        )
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n
@@ -1459,6 +1476,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         max_logits_bytes: int,
         request_offset: int = 0,
         fused_mqa_topk_eligible: bool = False,
+        paged_mqa_topk_eligible: bool = False,
     ) -> list[tuple[slice, slice]]:
         """Split this step's prefill requests into chunks, respecting:
         - N constraint: total_seq_lens <= workspace_size (existing O(N)
@@ -1475,17 +1493,32 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         limit, so only a single request longer than it takes the logits-budget
         path. Chunks the dispatch keeps dense are row-split by the indexer.
 
+        With `paged_mqa_topk_eligible` each long request gets one chunk for that
+        kernel, which reads the paged cache and is bounded by neither limit.
+
         Returns list of (req_slice, query_slice) tuples.
         """
         chunks: list[tuple[slice, slice]] = []
         n = len(compressed_seq_lens_cpu)
         max_logits_elems = max_logits_bytes // 4
         end = 0
+        paged = [
+            paged_mqa_topk_eligible and paged_mqa_topk_request(s, q)
+            for s, q in zip(
+                compressed_seq_lens_cpu.tolist(), prefill_query_lens_cpu.tolist()
+            )
+        ]
 
         while end < n:
+            if paged[end]:
+                req = end + request_offset
+                rows = prefill_query_lens_cpu[end].item()
+                chunks.append((slice(req, req + 1), slice(0, rows)))
+                end += 1
+                continue
             start, chunk_m, chunk_n = end, 0, 0
 
-            while end < n:
+            while end < n and not paged[end]:
                 q, s = (
                     prefill_query_lens_cpu[end].item(),
                     compressed_seq_lens_cpu[end].item(),
@@ -1694,6 +1727,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     max_logits_bytes,
                     request_offset=num_decodes,
                     fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
+                    paged_mqa_topk_eligible=self.paged_mqa_topk_eligible,
                 )
 
             chunks = []

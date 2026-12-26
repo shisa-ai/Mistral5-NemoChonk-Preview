@@ -42,6 +42,11 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
 from vllm.model_executor.kernels.attention.dsa.mqa_prefill_logits import (
     mqa_prefill_logits,
 )
+from vllm.model_executor.kernels.attention.dsa.paged_mqa_topk import (
+    paged_mqa_topk,
+    paged_mqa_topk_request,
+    use_paged_mqa_topk,
+)
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -646,6 +651,7 @@ def sparse_attn_indexer(
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
     prefill_num_heads: int = 0,
+    use_paged_topk: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -706,6 +712,17 @@ def sparse_attn_indexer(
             # Allocate the largest fused_mqa_topk workspaces so they are
             # accounted for (freed again, they overlap the dense logits below).
             get_fused_mqa_topk_workspaces(q_quant.device, q_quant.shape[0])
+        if use_paged_topk:
+            # Compiles the kernel and accounts for its scratch.
+            rows = q_quant.shape[0]
+            paged_mqa_topk(
+                q_quant[:, :prefill_num_heads],
+                weights[:, :prefill_num_heads],
+                kv_cache.new_zeros((1, 64, head_dim + 4)),
+                topk_indices_buffer.new_zeros(1),
+                topk_indices_buffer.new_zeros(rows),
+                topk_indices_buffer.new_empty((rows, topk_tokens)),
+            )
 
         # Decode rows per step: each decode is padded to 1 + speculative tokens.
         # The profiling run sets the vLLM config; other dummy runs may not.
@@ -918,6 +935,21 @@ def sparse_attn_indexer(
             assert chunk.local_cu_seq_lens is not None
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+            row_start, row_end = chunk.token_start, chunk.token_end
+            if (
+                use_paged_topk
+                and chunk.num_reqs == 1
+                and paged_mqa_topk_request(chunk.max_seqlen_k, row_end - row_start)
+            ):
+                paged_mqa_topk(
+                    prefill_q[row_start:row_end, :prefill_num_heads],
+                    prefill_weights[row_start:row_end, :prefill_num_heads],
+                    prefill_kv_cache,
+                    chunk.block_table[0],
+                    chunk.cu_seqlen_ke,
+                    topk_indices_buffer[row_start:row_end, :topk_tokens],
+                )
+                continue
             if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
                 ops.cp_gather_indexer_k_quant_cache(
                     prefill_kv_cache,
@@ -926,8 +958,6 @@ def sparse_attn_indexer(
                     chunk.block_table,
                     chunk.local_cu_seq_lens,
                 )
-
-            row_start, row_end = chunk.token_start, chunk.token_end
 
             # PCP + DCP KV all-gather.
             deinterleave_idx = chunk.pcp_deinterleave_idx
@@ -1372,6 +1402,7 @@ def sparse_attn_indexer_fake(
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
     prefill_num_heads: int = 0,
+    use_paged_topk: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1462,6 +1493,19 @@ class SparseAttnIndexer(CustomOp):
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
+        self.use_paged_topk = (
+            compress_ratio == 1
+            and candidate_blocks is None
+            and self.dcp_world_size == 1
+            and not self.use_pcp
+            and use_paged_mqa_topk(
+                num_heads=prefill_num_heads,
+                head_dim=head_dim,
+                topk=topk_tokens,
+                block_size=vllm_config.cache_config.block_size,
+                fp4_cache=use_fp4_cache,
+            )
+        )
         self.dcp_direct_topk_max_rows = 0
         if (
             self.dcp_world_size > 1
@@ -1590,6 +1634,7 @@ class SparseAttnIndexer(CustomOp):
             logits_dtype=self.logits_dtype,
             dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
             prefill_num_heads=self.prefill_num_heads,
+            use_paged_topk=self.use_paged_topk,
         )
 
     def forward_xpu(

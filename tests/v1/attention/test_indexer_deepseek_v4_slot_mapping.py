@@ -714,6 +714,26 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_num_states():
     torch.testing.assert_close(valid_slots, expected)
 
 
+def test_paged_topk_gate_uses_kernel_block_size(dist_init, monkeypatch):
+    """Hybrid models raise the manager's block size past the 64-token pages."""
+    monkeypatch.setattr(
+        indexer_module, "use_paged_mqa_topk", lambda *, block_size, **_: block_size
+    )
+    vllm_config = create_vllm_config(max_model_len=2816)
+    vllm_config.cache_config.block_size = 1408
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=132, dtype=torch.uint8
+    )
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=spec,
+        layer_names=["dummy"],
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        block_table_width=44,
+    )
+    assert builder.paged_mqa_topk_eligible == 64
+
+
 @pytest.mark.parametrize("compress_ratio", [1, 4])
 @pytest.mark.parametrize("pcp,dcp", [(1, 1), (4, 1), (1, 4), (4, 4)])
 def test_indexer_prefill_budget_matches_compressed_workspace(
