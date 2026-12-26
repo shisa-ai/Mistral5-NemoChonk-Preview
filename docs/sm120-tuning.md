@@ -56,54 +56,104 @@ Quality gates (smoke / GSM8K / broader / translation chrF-lite threshold 30):
 
 ## Before/After benchmark tables (2026-12-26)
 
-GPU0, 32K, launcher defaults (NVFP4 targets, alpha128k draft vocabulary,
-dynamic MTP depth), 8192 batched tokens, 0.90 memory, Humming, the benchmark
-client (`bench_nemochonk.py`). Before rows are the early SM120 bring-up
-`235413e`; After rows are the current default configuration `e390eb6` (decode
-rows were remeasured on both commits 2026-12-26). Values are medians with
-min–max across repeats (decode 3, prefill 2, concurrency 2). Warm rows use the
-default prefix caching (`enable_prefix_caching=True`), so repeated prompt text
-hits the shared prefix cache; cold rows use `--no-enable-prefix-caching`.
+GPU0, 32K, same session and client (`bench_nemochonk.py`), three passes per
+server. Before is `235413e` (`humming-kernels` 0.1.20, MTP depth 3, no online
+targets); After is the current default. Medians with min–max.
 
-### Prefill (single request, TTFT)
+These replace earlier tables that compared an uncached Before (251.0 ms at 1,624
+tokens, 1,367.8 ms at 8 concurrent) with a prefix-cached After, which overstated
+prefill and concurrent TTFT gains.
 
-| Prompt tokens | Before TTFT | After TTFT (warm) | Before prompt tok/s | After prompt tok/s | Change |
-| --- | --- | --- | --- | --- | --- |
-| 1,624 (long prompt) | 251.0 ms (250.7–327.4) | **36.5 ms** (35.9–37.2) | 6.5k | **44.5k** (43.6k–45.2k) | **6.9×** |
-| 1,621 | not measured | **35.1 ms** (34.5–35.6) | — | **46.2k** (45.5k–46.9k) | — |
-| 3,221 | not measured | **41.8 ms** | — | **77.0k** | — |
-| 6,421 | not measured | **71.2 ms** (71.1–71.3) | — | **90.2k** (90.0k–90.3k) | — |
+### Prefill (single request, TTFT ms)
 
-Cold prefill (prefix caching off):
+| Prompt tokens | Prefix cache | Before | After | Change |
+| ---: | --- | ---: | ---: | ---: |
+| 1,621 | off | 102.8 (102.2–105.4) | 78.4 (78.3–78.4) | 1.31× |
+| 3,221 | off | 186.1 (183.1–188.8) | 139.0 (138.6–139.6) | 1.34× |
+| 6,421 | off | 351.7 (346.3–356.8) | 273.0 (271.8–276.7) | 1.29× |
+| 1,621 | on, warm | 50.0 (49.7–50.4) | 35.2 (34.5–35.2) | 1.42× |
+| 3,221 | on, warm | 58.1 (57.8–58.3) | 42.0 (41.8–42.4) | 1.38× |
+| 6,421 | on, warm | 80.2 (79.8–83.7) | 62.4 (60.4–63.3) | 1.29× |
 
-| Prompt tokens | TTFT | prompt tok/s |
-| --- | --- | --- |
-| 1,624 (long prompt) | 79.4 ms (78.4–80.7) | 20.5k (20.1k–20.7k) |
-| 1,621 | 78.6 ms (78.3–78.9) | 20.6k (20.5k–20.7k) |
-| 3,221 | 138.3 ms (138.1–138.4) | 23.3k |
-| 6,421 | 271.2 ms (270.9–271.5) | 23.7k (23.6k–23.7k) |
+### Decode (single stream, `mtpbench`, 256 output tokens)
 
-### Decode (single stream, 25-token prompt, 128 output tokens)
+Ten held-out prompts, three passes; code is the four code prompts. Throughput is
+output tokens over summed request time. Parentheses give the range across passes.
 
-| Metric | Before | After | Change |
-| --- | --- | --- | --- |
-| Output throughput (MTP) | 174.3 tok/s (172.2–176.7) | **337.1 tok/s** (314.6–353.1) | **1.93×** |
-| Output throughput (no MTP) | 126.3 tok/s (126.3–126.4) | **221.6 tok/s** (221.1–221.7) | **1.75×** |
-| ITL (MTP) | 5.44 ms (5.37–5.53) | **2.76 ms** (2.61–2.98) | **49% lower** |
-| ITL (no MTP) | 7.72 ms (7.72–7.72) | **4.34 ms** (4.34–4.35) | **44% lower** |
-| TTFT (MTP) | 42.3 ms (41.3–43.5) | **28.9 ms** (28.7–30.5) | **32% lower** |
-| TTFT (no MTP) | 32.4 ms (31.6–32.6) | **25.8 ms** (25.8–27.1) | **20% lower** |
+| Mode | Metric | Before | After | Change |
+| --- | --- | ---: | ---: | ---: |
+| No MTP | Output tok/s | 126.8 (126.7–126.9) | 222.5 (222.4–222.6) | 1.75× |
+| MTP | Output tok/s | 153.9 (153.3–154.3) | 312.9 (306.5–321.6) | 2.03× |
+| MTP (code) | Output tok/s | 178.3 (173.5–181.5) | 358.4 (332.6–377.2) | 2.01× |
+| No MTP | ITL ms | 7.80 (7.79–7.80) | 4.41 (4.41–4.41) | 43% lower |
+| MTP | ITL ms | 5.99 (5.92–6.12) | 2.88 (2.77–3.08) | 52% lower |
+| MTP (code) | ITL ms | 5.29 (5.24–5.61) | 2.65 (2.55–2.93) | 50% lower |
 
-MTP uses depth 3 for single-stream decode; no MTP disables speculative decoding.
+Acceptance over all ten prompts: 0.328 before, 0.397 after.
 
 ### Concurrency (~1.6K-token prompts, 128 output tokens per request)
 
-| Concurrency | Metric | Before | After | Change |
-| --- | --- | --- | --- | --- |
-| 8 | Output throughput | 396.7 tok/s | **1,251.8 tok/s** (1,219.3–1,284.2) | **3.16×** |
-| 8 | TTFT p50 / max | 1,367.8 / 1,577.4 ms | **135.4 / 135.6 ms** (p50 range 110.6–160.3) | **10.1× / 11.6× lower** |
-| 16 | Output throughput | not measured | **1,894.4 tok/s** (1,892.0–1,896.8) | — |
-| 16 | TTFT p50 / max | not measured | **187.6 / 187.9 ms** (p50 range 185.7–189.5) | — |
+| Concurrency | Prefix cache | Metric | Before | After | Change |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 8 | on, warm | Output tok/s | 894.8 (873.2–894.9) | 1,329.0 (1,280.7–1,331.7) | 1.49× |
+| 8 | on, warm | TTFT p50 ms | 138.8 (134.9–146.2) | 107.7 (106.5–111.4) | 1.29× |
+| 16 | on, warm | Output tok/s | 1,346.9 (1,327.7–1,384.0) | 1,975.4 (1,932.7–1,976.4) | 1.47× |
+| 16 | on, warm | TTFT p50 ms | 237.8 (228.0–260.1) | 183.9 (181.0–191.8) | 1.29× |
+| 8 | off | Output tok/s | 573.2 (566.8–579.3) | 838.7 (810.5–843.5) | 1.46× |
+| 8 | off | TTFT p50 ms | 702.6 (695.7–714.5) | 559.5 (554.7–559.8) | 1.26× |
+| 16 | off | Output tok/s | 771.8 (761.6–777.6) | 1,029.0 (1,019.9–1,031.7) | 1.33× |
+| 16 | off | TTFT p50 ms | 1,401.4 (1,384.9–1,409.2) | 1,106.9 (1,102.5–1,113.5) | 1.27× |
+
+## Upstream backports (2026-12-26)
+
+GPU0, prefix caching off, two server launches per arm in ABBA order. Medians.
+
+**MTP shortcut residual** ([vllm#75718](https://github.com/vllm-project/vllm/issues/75718)):
+the fused add + RMSNorm updated `residual` in place before the draft MoE read it.
+32K context:
+
+| Workload | Output tok/s | E2E p50 ms | Draft acceptance |
+| --- | ---: | ---: | ---: |
+| short | 302.2 -> 355.8 | 423.5 -> 359.6 | 0.384 -> 0.520 |
+| chat2k | 267.8 -> 279.2 | 478.0 -> 458.4 | 0.406 -> 0.450 |
+| long6k | 195.5 -> 193.5 | 654.6 -> 661.4 | 0.412 -> 0.405 |
+| conc8 | 799.3 -> 817.9 | 1246 -> 1218 | 0.498 -> 0.535 |
+| conc16 | 1026 -> 1039 | 1949 -> 1934 | 0.505 -> 0.537 |
+| mixed | 725.4 -> 734.5 | 1556 -> 1527 | 0.514 -> 0.560 |
+| mtpbench | 271.6 -> 298.6 | 455.2 -> 417.7 | 0.309 -> 0.378 |
+
+Step time is unchanged, so the gain comes from acceptance; long6k is within noise.
+
+**4-head indexer prefill** ([#35](https://github.com/mistral/Mistral5-NemoChonk-Preview/issues/35)):
+DeepGEMM needs 32 query heads, so Nano's 4 were zero-padded. Prefill on SM12x now
+scores only the real heads; decode is unchanged. Cold single requests at 262K
+context, three prompts per launch:
+
+| Prompt tokens | TTFT s | Change |
+| ---: | ---: | ---: |
+| 20,078 | 0.874 -> 0.863 | -1.3% |
+| 50,078 | 2.352 -> 2.236 | -4.9% |
+| 100,079 | 5.251 -> 4.728 | -10.0% |
+| 185,079 | 11.666 -> 9.546 | -18.2% |
+
+Both builds retrieved all 72 of 72 codes hidden in the prompts.
+
+**Humming 0.1.21.post1** ([vllm#74834](https://github.com/vllm-project/vllm/pull/74834)):
+no regression from 0.1.20. Mixed output rose 733.4 -> 765.6 tok/s; other
+differences were within noise or followed draft acceptance.
+
+**Draft depth**, retested with the residual fix; the default stays:
+
+| Schedule | mtpbench tok/s | conc8 tok/s | conc16 tok/s |
+| --- | ---: | ---: | ---: |
+| `[[1,4,3],[5,64,2]]` (default) | 295.6 | 816.0 | 1035 |
+| `[[1,4,4],[5,64,2]]` | 258.0 | 815.3 | 1025 |
+| `[[1,4,3],[5,64,3]]` | 297.0 | 798.8 | 1010 |
+
+**Quality**, all backports combined: smoke 10/10, broader 14/14, chrF-lite 38.57.
+Full GSM8K (1,319 questions, 8 concurrent): 1,264 before the backports, 1,263
+after (12 vs 11 discordant). The benchmark and quality run passed with
+`--jit-monitor-mode error`.
 
 ## API compatibility (2026-12-26)
 

@@ -7,42 +7,40 @@ This is an initial effort to juice up performance and get a little more "brrrr" 
 
 ## Results
 
-**Before** is an early SM120 bring-up ([`235413e`](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/commit/235413e)). **After** is [`e390eb6`](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/commit/e390eb6) at the 2026-12-26 default configuration (NVFP4 targets, alpha128k draft vocabulary, dynamic MTP depth). See [Code customizations](#code-customizations-in-this-fork) for more details.
+**Before** is an early SM120 bring-up ([`235413e`](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/commit/235413e)). **After** is the 2026-12-26 default configuration (NVFP4 targets, alpha128k draft vocabulary, dynamic MTP depth). Both were measured in the same session. See [Code customizations](#code-customizations-in-this-fork) for more details.
 
-### Prefill (single request, TTFT)
+### Prefill (single request, uncached TTFT)
 
-| Prompt tokens | Before TTFT | After TTFT | Before prompt tok/s | After prompt tok/s | Change |
-| --- | --- | --- | --- | --- | --- |
-| 1,624 (warm) | 251.0 ms (250.7–327.4) | **36.5 ms** (35.9–37.2) | 6.5k | **44.5k** (43.6k–45.2k) | **6.9×** |
-| 1,621 | not measured | **35.1 ms** (34.5–35.6) | — | **46.2k** (45.5k–46.9k) | — |
-| 3,221 | not measured | **41.8 ms** | — | **77.0k** | — |
-| 6,421 | not measured | **71.2 ms** (71.1–71.3) | — | **90.2k** (90.0k–90.3k) | — |
+| Prompt tokens | Before | After | Change |
+| ---: | ---: | ---: | ---: |
+| 1,621 | 102.8 ms | **78.4 ms** | **1.31×** |
+| 3,221 | 186.1 ms | **139.0 ms** | **1.34×** |
+| 6,421 | 351.7 ms | **273.0 ms** | **1.29×** |
 
-See [full details](docs/sm120-tuning.md#beforeafter-benchmark-tables-2026-12-26) of prefill testing.
+### Decode (single stream, `mtpbench`, 256 output tokens)
 
-### Decode (single stream, 25-token prompt, 128 output tokens)
+| Output tok/s | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| No MTP | 126.8 | **222.5** | **1.75×** |
+| MTP | 153.9 | **312.9** | **2.03×** |
+| MTP (code) | 178.3 | **358.4** | **2.01×** |
 
-| Metric | Before | After | Change |
-| --- | --- | --- | --- |
-| Output throughput (MTP) | 174.3 tok/s (172.2–176.7) | **337.1 tok/s** (314.6–353.1) | **1.93×** |
-| Output throughput (no MTP) | 126.3 tok/s (126.3–126.4) | **221.6 tok/s** (221.1–221.7) | **1.75×** |
-| ITL (MTP) | 5.44 ms (5.37–5.53) | **2.76 ms** (2.61–2.98) | **49% lower** |
-| ITL (no MTP) | 7.72 ms (7.72–7.72) | **4.34 ms** (4.34–4.35) | **44% lower** |
-| TTFT (MTP) | 42.3 ms (41.3–43.5) | **28.9 ms** (28.7–30.5) | **32% lower** |
-| TTFT (no MTP) | 32.4 ms (31.6–32.6) | **25.8 ms** (25.8–27.1) | **20% lower** |
-
-MTP uses depth 3 for single-stream decode; no MTP disables speculative decoding.
+| ITL | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| No MTP | 7.80 ms | **4.41 ms** | **43% lower** |
+| MTP | 5.99 ms | **2.88 ms** | **52% lower** |
+| MTP (code) | 5.29 ms | **2.65 ms** | **50% lower** |
 
 ### Concurrency (~1.6K-token prompts, 128 output tokens per request)
 
 | Concurrency | Metric | Before | After | Change |
-| --- | --- | --- | --- | --- |
-| 8 | Output throughput | 396.7 tok/s | **1,251.8 tok/s** (1,219.3–1,284.2) | **3.16×** |
-| 8 | TTFT p50 / max | 1,367.8 / 1,577.4 ms | **135.4 / 135.6 ms** | **10.1× / 11.6× lower** |
-| 16 | Output throughput | not measured | **1,894.4 tok/s** (1,892.0–1,896.8) | — |
-| 16 | TTFT p50 / max | not measured | **187.6 / 187.9 ms** | — |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | Output tok/s | 894.8 | **1,329.0** | **1.49×** |
+| 8 | TTFT p50 | 138.8 ms | **107.7 ms** | **1.29×** |
+| 16 | Output tok/s | 1,346.9 | **1,975.4** | **1.47×** |
+| 16 | TTFT p50 | 237.8 ms | **183.9 ms** | **1.29×** |
 
-Medians with min–max across repeats; concurrency uses the default prefix caching.
+Medians. Concurrency uses the default prefix caching. [Ranges, cached prefill, and uncached concurrency](docs/sm120-tuning.md#beforeafter-benchmark-tables-2026-12-26).
 
 ## How to run
 
@@ -107,7 +105,9 @@ Full tables, quality gates, and rejected experiments: [docs/sm120-tuning.md](doc
 - **Compact CUDA graphs:** decode `[1,2,4,8,16,32,64]` and prefill `[1,2,4,8,16,32,64,128,256,512]` cut startup and graph memory with neutral latency.
 - **NVFP4 online targets:** `lm_head`, dense MLP `.mlp.w[12]`, and `shared_experts.w2` use NVFP4 (`nvfp4_weight_only`); `wqkv_gate` and routed experts use MXFP4. E2E -0.4% to -3.4% vs MXFP8/MXFP4; 2026-12-26 decode step -26% to -27% vs checkpoint, -5% to -8% vs previous default. [Details](docs/sm120-tuning.md#nvfp4-online-targets-2026-12-21)
 - **Quantized heads:** FP32 `head_dtype` widens the quantized projection's **output**; it does not perform an FP32 projection. The NVFP4 draft copy is derived from the BF16 source, not the packed target; when the target `lm_head` is NVFP4, its source is stashed for the draft copy. Supply fresh BF16 weights to change the shared head; draft-only updates can omit an unchanged head.
-- **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy; dynamic depth is `[[1,4,3],[5,64,2]]`. E2E p50 -0.9% to -3.5% single-stream, -2.2%/-3.1% conc 8/16. Held-out `mtpbench` (10 prompts, 256 tokens): mean E2E 867.6 ms, output 295.1 tok/s, acceptance 0.351; reproduce with `benchmarks/benchmark_mtpbench.py`. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20)
+- **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy; dynamic depth is `[[1,4,3],[5,64,2]]`. E2E p50 -0.9% to -3.5% single-stream, -2.2%/-3.1% conc 8/16. Held-out `mtpbench` (10 prompts, 256 tokens): output 312.9 tok/s, acceptance 0.397; reproduce with `benchmarks/benchmark_mtpbench.py`. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20)
+- **MTP residual fix:** the draft MoE now reads the residual before the in-place update. Held-out `mtpbench` output +10%, conc 8/16 +2.3%/+1.3%. [Details](docs/sm120-tuning.md#upstream-backports-2026-12-26)
+- **Long-prompt prefill:** the sparse indexer scores Nano's 4 real heads instead of 32 padded ones. Cold TTFT -10% at 100K tokens, -18% at 185K. [Details](docs/sm120-tuning.md#upstream-backports-2026-12-26)
 - **MoE router gate:** BF16 router gate GEMM (no forced FP32 compute) for the SM120 path.
 - **Tool-call serialization:** backported upstream Mistral fix with parser/renderer tests.
 - **API compatibility:** Responses API content parts, forced tool calls, and `thinking_token_budget` work with the Mistral tokenizer; the effort map accepts Claude Code's `medium`/`xhigh`. [Details](docs/sm120-tuning.md#api-compatibility-2026-12-26)
