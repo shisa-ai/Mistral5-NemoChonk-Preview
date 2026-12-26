@@ -9,6 +9,42 @@ All measurements use one RTX PRO 6000 Blackwell (SM120, 96 GiB), model snapshot
 backend, and 0.90 memory utilization. Batching, prefix-cache, and MTP settings
 are stated per section.
 
+## Post-merge replay
+
+GPU0 RTX PRO 6000, Nano snapshot `734979ee6f2e51b194a223139ce58b00f7a6dde2`,
+fork `24ccfaf`, Humming 0.1.21.post1. The baseline and final replay used
+the same defaults. Differences between runs are not optimization gains.
+All 1,524 requests in each sweep passed. Median aggregate output tokens/s
+across three bursts, ~1.6K input and 128 output tokens per request:
+
+| Requests | 32K warm | 32K cache off | 262K warm | 262K cache off |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 306.5 | 271.6 | 288.5 | 263.5 |
+| 2 | 471.2 | 418.2 | 474.5 | 408.1 |
+| 4 | 736.8 | 593.0 | 753.2 | 599.0 |
+| 8 | 1269.8 | 803.6 | 1284.8 | 811.0 |
+| 16 | 1961.1 | 1043.3 | 1987.5 | 1040.4 |
+| 32 | 2813.5 | 1211.3 | 2827.0 | 1221.0 |
+| 64 | 3796.2 | 1357.1 | 3808.6 | 1347.6 |
+
+At 32K, uncached first token took 77.7/140.5/277.0 ms at 1,621/3,221/6,421
+tokens. Three `benchmark_mtpbench.py` passes gave 313.8 tok/s and 2.91 ms
+median inter-token latency with MTP, 222.7 tok/s and 4.41 ms without.
+Code with MTP: 361.4 tok/s, 2.67 ms. At 262K, all nine cold retrieval
+prompts through 240K and all 12 tool sessions passed. GSM8K: 1,264/1,319;
+smoke 10/10, broader 14/14, translation chrF-lite 39.57 on 25 examples.
+
+For short streams sharing a server with 100K prefill, try
+`--max-num-batched-tokens 4096 --max-num-seqs 64`. On GPU3 this reduced
+short first-token p95 from 872–888 to 409 ms versus 8192/64 but increased
+long median first-token latency from 4.87–4.96 to 5.18 seconds.
+
+Strict monitoring is not guaranteed on this revision. First budget use can
+compile two kernels, and a 185K prefill at 4096/64 triggered unsplit FP8
+attention compilation. Only a separate warmup-patched GPU3 worktree passed
+that combined strict replay. See `shisa-ai/sm120-tuning` under
+`nemochonk/scripts/final_*.sh` and `nemochonk/evidence/postmerge-final.*`.
+
 ## Current defaults (2026-12-26)
 
 GPU0 matched comparison, same fork `e390eb6` and server settings, 1-2 repeats.

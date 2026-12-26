@@ -7,6 +7,26 @@ This is an initial effort to juice up performance and get a little more "brrrr" 
 
 ## Results
 
+### Current GPU0 replay (2026-12-26, `24ccfaf`)
+
+At 262,144 context, median aggregate output tokens/s over three bursts of
+~1,600 prompt tokens and 128 generated tokens per request:
+
+| Concurrent requests | Warm prefix | Cache disabled | Warm first token p50 (ms) | Warm end-to-end p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 288.5 | 263.5 | 36.3 | 443.6 |
+| 2 | 474.5 | 408.1 | 61.0 | 539.0 |
+| 4 | 753.2 | 599.0 | 100.2 | 678.6 |
+| 8 | 1284.8 | 811.0 | 105.6 | 794.2 |
+| 16 | 1987.5 | 1040.4 | 184.2 | 1017.6 |
+| 32 | 2827.0 | 1221.0 | 336.9 | 1432.4 |
+| 64 | 3808.6 | 1347.6 | 631.8 | 2137.0 |
+
+At 32K, single-stream `mtpbench` reached 313.8 tok/s with MTP and 222.7
+without it. [Both contexts, quality and strict-mode limits](docs/sm120-tuning.md#post-merge-replay).
+
+### Historical bring-up comparison
+
 **Before** is an early SM120 bring-up ([`235413e`](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/commit/235413e)). **After** is the 2026-12-26 default configuration (NVFP4 targets, alpha128k draft vocabulary, dynamic MTP depth). Both were measured in the same session. See [Code customizations](#code-customizations-in-this-fork) for more details.
 
 ### Prefill (single request, uncached TTFT)
