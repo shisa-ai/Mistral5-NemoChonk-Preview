@@ -13,7 +13,7 @@ Detailed tables, quality gates, and rejected experiments: [docs/sm120-tuning.md]
 - Quality: smoke 10/10, GSM8K 98/100, broader 14/14, translation chrF-lite 40.13 (threshold 30).
 - Table: [docs/sm120-tuning.md#current-defaults-2026-12-26](docs/sm120-tuning.md#current-defaults-2026-12-26); raw summary: [nvfp4-vs-baseline-gpu0-summary.json](https://github.com/shisa-ai/sm120-tuning/blob/main/nemochonk/evidence/nvfp4-vs-baseline-gpu0-summary.json).
 
-**Initial bring-up (2026-12-18):** "Before" is the early SM120 bring-up (Humming, MTP depth 3, SM120 Humming MXFP4 routed experts; no online targets or kernel tuning). "After" is the initial tuned configuration; later changes are under [Progression](#progression).
+**Before / After (2026-12-18):** Before is the early SM120 bring-up; After is the initial tuned configuration. Later changes are under [Progression](#progression).
 
 ### Decode (single stream, 25-token prompt, 128 output tokens)
 
