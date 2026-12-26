@@ -37,17 +37,17 @@ Single-stream `mtpbench`, 256 output tokens per request. Multi-token prediction 
 
 ### Concurrency
 
-Total output across simultaneous requests with a warm shared prefix, 1,621 input tokens and 128 output tokens each. A dash means the original benchmark did not measure that concurrency.
+Total output across simultaneous requests. Each request had 1,621 input tokens (1,408 cached in a shared prefix) and 128 output tokens. We reran Before at every concurrency level using the same client and prompts as After.
 
 | Requests | Before (output tok/s) | After (output tok/s) | Change | Current first token p50 |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | — | **306.5** | — | 36.7 ms |
-| 2 | — | **471.2** | — | 64.4 ms |
-| 4 | — | **736.8** | — | 98.9 ms |
-| 8 | 894.8 | **1,269.8** | +41.9% | 114.0 ms |
-| 16 | 1,346.9 | **1,961.1** | +45.6% | 183.1 ms |
-| 32 | — | **2,813.5** | — | 349.1 ms |
-| 64 | — | **3,796.2** | — | 646.8 ms |
+| 1 | 181.1 | **306.5** | +69.3% | 36.7 ms |
+| 2 | 294.2 | **471.2** | +60.2% | 64.4 ms |
+| 4 | 511.8 | **736.8** | +44.0% | 98.9 ms |
+| 8 | 882.7 | **1,269.8** | +43.9% | 114.0 ms |
+| 16 | 1,403.4 | **1,961.1** | +39.7% | 183.1 ms |
+| 32 | 2,201.0 | **2,813.5** | +27.8% | 349.1 ms |
+| 64 | 2,929.1 | **3,796.2** | +29.6% | 646.8 ms |
 
 [262K and uncached results](docs/sm120-tuning.md#post-merge-replay) · [Original benchmark and ranges](docs/sm120-tuning.md#beforeafter-benchmark-tables-2026-12-26)
 
