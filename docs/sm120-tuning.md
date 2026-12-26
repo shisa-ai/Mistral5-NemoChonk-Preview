@@ -6,9 +6,8 @@ The fork summary is in [README.md](../README.md).
 All measurements use one RTX PRO 6000 Blackwell (SM120, 96 GiB), model snapshot
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`, `--max-model-len 32768`,
 `temperature=0`, 128-token outputs (`reasoning_effort=low`), Humming linear
-backend, 64 sequences / 8192 batched tokens, 0.90 memory utilization, and
-prefix cache off unless noted. MTP depth and draft vocabulary are stated per
-section.
+backend, and 0.90 memory utilization. Batching, prefix-cache, and MTP settings
+are stated per section.
 
 ## Current defaults (2026-12-26)
 
@@ -58,12 +57,13 @@ Quality gates (smoke / GSM8K / broader / translation chrF-lite threshold 30):
 ## Before/After benchmark tables (2026-12-26)
 
 GPU0, 32K, launcher defaults (NVFP4 targets, alpha128k draft vocabulary,
-dynamic MTP depth), 64 sequences / 8192 batched tokens, 0.90 memory, Humming,
-the benchmark client (`bench_nemochonk.py`). Before rows are the early 2026-12-18
-bring-up; After rows are the current default configuration. Values are medians
-with min–max across repeats (decode 3, prefill 2, concurrency 2). Warm rows use
-the default prefix caching (`enable_prefix_caching=True`), so repeated prompt
-text hits the shared prefix cache; cold rows use `--no-enable-prefix-caching`.
+dynamic MTP depth), 8192 batched tokens, 0.90 memory, Humming, the benchmark
+client (`bench_nemochonk.py`). Before rows are the early SM120 bring-up
+`235413e`; After rows are the current default configuration `e390eb6` (decode
+rows were remeasured on both commits 2026-12-26). Values are medians with
+min–max across repeats (decode 3, prefill 2, concurrency 2). Warm rows use the
+default prefix caching (`enable_prefix_caching=True`), so repeated prompt text
+hits the shared prefix cache; cold rows use `--no-enable-prefix-caching`.
 
 ### Prefill (single request, TTFT)
 
@@ -87,9 +87,14 @@ Cold prefill (prefix caching off):
 
 | Metric | Before | After | Change |
 | --- | --- | --- | --- |
-| Output throughput | 124.5 tok/s (121.0–132.3) | **307.6 tok/s** (267.4–353.3) | **2.47×** |
-| ITL | 6.16 ms (5.69–6.28) | **3.05 ms** (2.62–3.54) | **51% lower** |
-| TTFT | 245.4 ms (244.6–260.5) | **29.4 ms** (29.3–29.6) | **8.3× lower** |
+| Output throughput (MTP) | 174.3 tok/s (172.2–176.7) | **337.1 tok/s** (314.6–353.1) | **1.93×** |
+| Output throughput (no MTP) | 126.3 tok/s (126.3–126.4) | **221.6 tok/s** (221.1–221.7) | **1.75×** |
+| ITL (MTP) | 5.44 ms (5.37–5.53) | **2.76 ms** (2.61–2.98) | **49% lower** |
+| ITL (no MTP) | 7.72 ms (7.72–7.72) | **4.34 ms** (4.34–4.35) | **44% lower** |
+| TTFT (MTP) | 42.3 ms (41.3–43.5) | **28.9 ms** (28.7–30.5) | **32% lower** |
+| TTFT (no MTP) | 32.4 ms (31.6–32.6) | **25.8 ms** (25.8–27.1) | **20% lower** |
+
+MTP uses depth 3 for single-stream decode; no MTP disables speculative decoding.
 
 ### Concurrency (~1.6K-token prompts, 128 output tokens per request)
 
@@ -171,6 +176,17 @@ prompts, 256 tokens): mean E2E 1044.3 -> 998.8 ms (-4.4%), output 245.1 ->
 Quality: smoke 10/10, broader 14/14, translation 25/25 mean chrF-lite 42.18.
 262K validation: 27.37 GiB KV cache, startup 41.3 s, 240,021-token prompt TTFT
 16.12 s / E2E 16.13 s.
+
+Current-default `mtpbench` (2026-12-26 GPU0, `e390eb6`, 10 prompts, 256 tokens,
+32K, MTP on): 10/10 requests, mean E2E 867.6 ms, p50 806.0 ms, ITL p50
+3.05 ms, output 295.1 tok/s, acceptance 0.351. Reproduce with the bundled
+fixture and client:
+
+```bash
+.venv/bin/python benchmarks/benchmark_mtpbench.py --url http://127.0.0.1:8010
+```
+
+Fixture: `benchmarks/mtpbench-code-general-ja.jsonl`.
 
 ## 2026-12-20 regression checks
 
