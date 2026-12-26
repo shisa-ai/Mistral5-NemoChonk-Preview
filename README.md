@@ -19,6 +19,19 @@ One request, prefix caching disabled. Input tok/s is the prompt length divided b
 | 3,221 | 17,306 | **22,918** | +32.4% |
 | 6,421 | 18,255 | **23,184** | +27.0% |
 
+### Long prompts
+
+Time to first token for one uncached request at 1M context. Here Before is `c76b271` and After is `207dc38`, with the same settings.
+
+| Prompt tokens | Before | After | Change |
+| ---: | ---: | ---: | ---: |
+| 63,870 | 2.92 s | **2.91 s** | −0.5% |
+| 240,000 | 12.82 s | **11.63 s** | −9.3% |
+| 489,874 | 31.91 s | **25.40 s** | −20.4% |
+| 1,000,000 | 92.59 s | **57.98 s** | −37.4% |
+
+[1M settings, 262K results and checks](docs/sm120-tuning.md#fused-indexer-prefill-2026-12-27)
+
 ### Decode
 
 Single-stream `mtpbench`, 256 output tokens per request. Multi-token prediction (MTP) is enabled by default.
@@ -100,7 +113,7 @@ curl http://127.0.0.1:8010/v1/chat/completions \
 - **Speculative decoding:** checkpoint MTP drafter with `num_speculative_tokens: 3`, an NVFP4 copy of the draft `lm_head`, the 131K-row draft vocabulary subset plus dynamic prompt/recent tokens, and `[[1,4,3],[5,64,2]]` dynamic depth.
 - **Online targets:** NVFP4 `lm_head`, dense MLP `.mlp.w[12]`, and `shared_experts.w2`; MXFP4 GDN `self_attn.wqkv_gate` and routed expert `down_proj`/`up_proj`. Keep GDN `o_proj` in BF16; checkpoint-native MXFP8 layers (DSA `qkv_proj`/`o_proj`, indexer `wq_b`) remain unchanged.
 - **CUDA graphs:** compact grids `decode=[1,2,4,8,16,32,64]` and `prefill=[1,2,4,8,16,32,64,128,256,512]` cut startup and graph memory with latency neutral.
-- **Context:** tested at `--max-model-len 32768` and `262144`, including uncached retrieval at 240K tokens.
+- **Context:** tested at `--max-model-len 32768`, `262144` and `1048576`, including uncached retrieval at 1M tokens. 1M needs [different settings](docs/sm120-tuning.md#fused-indexer-prefill-2026-12-27).
 
 ## Code customizations in this fork
 
@@ -117,6 +130,7 @@ Full tables, quality gates, and rejected experiments: [docs/sm120-tuning.md](doc
 - **MTP draft vocabulary:** `draft_vocab_file` restricts the NVFP4 draft `lm_head` to a subset and scores per-request prompt/recent tokens outside the subset with a packed full-head copy; dynamic depth is `[[1,4,3],[5,64,2]]`. E2E p50 -0.9% to -3.5% single-stream, -2.2%/-3.1% conc 8/16. Reproduce the decode results with `benchmarks/benchmark_mtpbench.py`. [Details](docs/sm120-tuning.md#mtp-draft-vocabulary-and-dynamic-schedule-2026-12-20)
 - **MTP residual fix:** the draft MoE now reads the residual before the in-place update. Held-out `mtpbench` output +10%, conc 8/16 +2.3%/+1.3%. [Details](docs/sm120-tuning.md#upstream-backports-2026-12-26)
 - **Long-prompt prefill:** the sparse indexer scores Nano's 4 real heads instead of 32 padded ones. Cold TTFT -10% at 100K tokens, -18% at 185K. [Details](docs/sm120-tuning.md#upstream-backports-2026-12-26)
+- **Fused indexer prefill:** requests with at least 32K tokens of context and 512 new tokens in a batch score and select sparse-attention keys in one kernel. Cold TTFT -37% at 1M tokens. The kernel is from [Local Inference Lab](https://github.com/local-inference-lab/flashinfer), via [Penny Royal 3.5](https://github.com/jpezzulli/pennyroyal) (Apache-2.0). [Details](docs/sm120-tuning.md#fused-indexer-prefill-2026-12-27)
 - **MoE router gate:** BF16 router gate GEMM (no forced FP32 compute) for the SM120 path.
 - **Tool-call serialization:** backported upstream Mistral fix with parser/renderer tests.
 - **API compatibility:** Responses API content parts, forced tool calls, and `thinking_token_budget` work with the Mistral tokenizer; the effort map accepts Claude Code's `medium`/`xhigh`. [Details](docs/sm120-tuning.md#api-compatibility-2026-12-26)

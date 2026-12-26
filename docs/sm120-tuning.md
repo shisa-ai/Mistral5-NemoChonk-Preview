@@ -45,6 +45,45 @@ attention compilation. Only a separate warmup-patched GPU3 worktree passed
 that combined strict replay. See `shisa-ai/sm120-tuning` under
 `nemochonk/scripts/final_*.sh` and `nemochonk/evidence/postmerge-final.*`.
 
+## Fused indexer prefill (2026-12-27)
+
+The sparse-attention indexer used to write every query-key score to memory and
+then scan the scores for the top 2,048. `207dc38` does both in one kernel for
+requests with at least 32,768 tokens of context and 512 new tokens in the batch,
+on SM120 with the FP8 cache. Shorter prefills, decode, decode context
+parallelism and batch-invariant mode are unchanged. The kernel is
+`fp8_prefill_fused` from Local Inference Lab's flashinfer, as shipped in Penny
+Royal 3.5.0 (Apache-2.0, `vllm/third_party/b12x_dsa_indexer`).
+
+Median TTFT in seconds over three uncached requests per length:
+
+| Prompt tokens | 1M context | 262K context |
+| ---: | ---: | ---: |
+| 63,870 | 2.92 -> 2.91 | 2.94 -> 3.00 |
+| 100,000 | — | 4.77 -> 4.79 |
+| 185,000 | — | 9.52 -> 9.16 |
+| 240,000 | 12.82 -> 11.63 | 13.00 -> 12.12 |
+| 489,874 | 31.91 -> 25.40 | — |
+| 1,000,000 | 92.59 -> 57.98 | — |
+
+The 262K column is GPU0 with the README command at `--max-model-len 262144`.
+The 1M column is GPU3 with these changes to that command:
+
+```bash
+VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=1536 vllm serve ... \
+  --max-model-len 1048576 --max-num-seqs 8 --max-num-batched-tokens 5888 \
+  --gpu-memory-utilization 0.85
+# decode_cudagraph_capture_request_sizes: [1,2,4,8]
+# num_speculative_tokens_per_batch_size: [[1,4,3],[5,8,2]]
+```
+
+An unrelated process held 12.7 GB on GPU3, so 0.85 is not a tuned value. All
+retrieval requests found their three keys, including eight simultaneous 240K
+prompts and two pairs of 1M prompts. In each pair the second request waited
+117-118 s, down from 186-187 s. Eight-stream coding output was unchanged.
+Tool sessions 12/12, smoke 10/10, broader 14/14, GSM8K 96/100 (earlier runs
+97-98; those prompts are too short to use this kernel).
+
 ## Current defaults (2026-12-26)
 
 GPU0 matched comparison, same fork `e390eb6` and server settings, 1-2 repeats.
